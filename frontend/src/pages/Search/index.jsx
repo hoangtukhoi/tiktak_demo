@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Hash, Search as SearchIcon, X } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Clock, Hash, X } from 'lucide-react';
 import Avatar from '../../components/common/Avatar';
 import FollowButton from '../../components/common/FollowButton';
+import SearchField from '../../components/search/SearchField';
 import { VideoTile } from '../../components/video/VideoCard';
-import { getForYouFeed, searchVideos } from '../../api/video.api';
+import { clearSearchHistory, getForYouFeed, getSearchDiscover, searchVideos } from '../../api/video.api';
 import { searchUsers } from '../../api/auth.api';
 import { formatCount } from '../../utils/format';
 
@@ -27,51 +28,86 @@ function UserRow({ u }) {
   );
 }
 
+/** Hàng chip hashtag (cuộn ngang trên điện thoại, xuống dòng trên máy tính) */
+function TagRow({ title, tags }) {
+  if (!tags?.length) return null;
+  return (
+    <section className="mt-5">
+      <h2 className="text-sm font-bold text-fg-muted">{title}</h2>
+      <div className="no-scrollbar -mx-4 mt-2 flex gap-2 overflow-x-auto px-4 lg:mx-0 lg:flex-wrap lg:px-0">
+        {tags.map((t) => <Link key={t} to={`/search?q=%23${encodeURIComponent(t)}`} className="chip shrink-0"><Hash size={14} className="text-fg-muted" />{t}</Link>)}
+      </div>
+    </section>
+  );
+}
+
+/** "Tìm kiếm gần đây": bấm để tìm lại, X để xoá 1 mục, "Xoá tất cả" */
+function History({ items, onRemove, onClear }) {
+  if (!items?.length) return null;
+  return (
+    <section className="mt-5">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-bold text-fg-muted">Tìm kiếm gần đây</h2>
+        <button onClick={onClear} className="text-sm font-semibold text-fg-muted hover:text-fg">Xoá tất cả</button>
+      </div>
+      <ul className="mt-1">
+        {items.map((h) => (
+          <li key={h} className="flex items-center gap-3">
+            <Link to={`/search?q=${encodeURIComponent(h)}`} className="flex min-w-0 flex-1 items-center gap-3 py-2 hover:text-brand-text">
+              <Clock size={17} strokeWidth={1.75} className="shrink-0 text-fg-muted" />
+              <span className="truncate">{h}</span>
+            </Link>
+            <button onClick={() => onRemove(h)} className="icon-btn !h-8 !w-8" aria-label={`Xoá "${h}" khỏi lịch sử`}><X size={16} /></button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export default function Search() {
   const [params] = useSearchParams();
-  const navigate = useNavigate();
   const q = params.get('q') || '';
-  const [input, setInput] = useState(q);
   const [tab, setTab] = useState('top');
   const [videos, setVideos] = useState(null);
   const [users, setUsers] = useState(null);
+  const [discover, setDiscover] = useState(null);
 
-  useEffect(() => { setInput(q); setTab('top'); }, [q]);
+  useEffect(() => { setTab('top'); }, [q]);
   useEffect(() => {
     let alive = true;
     setVideos(null); setUsers(null);
     if (!q) {
-      // chưa có endpoint xu hướng: lấy từ feed for-you
+      // Khám phá: lịch sử + hashtag hợp sở thích / xu hướng, lưới video lấy từ feed "Dành cho bạn"
+      getSearchDiscover().then((r) => alive && setDiscover(r)).catch(() => alive && setDiscover(null));
       getForYouFeed().then((v) => alive && setVideos(v)).catch(() => alive && setVideos([]));
       return () => { alive = false; };
     }
-    const term = q.replace(/^[#@]/, '');
-    searchVideos(term).then((v) => alive && setVideos(v)).catch(() => alive && setVideos([]));
-    searchUsers(term).then((u) => alive && setUsers(u)).catch(() => alive && setUsers([]));
+    // Video: giữ "#" để backend ưu tiên đúng hashtag; người dùng: bỏ #/@
+    searchVideos(q).then((v) => alive && setVideos(v)).catch(() => alive && setVideos([]));
+    searchUsers(q.replace(/^[#@]/, '')).then((u) => alive && setUsers(u)).catch(() => alive && setUsers([]));
     return () => { alive = false; };
   }, [q]);
 
-  const tags = videos && !q ? Object.entries(videos.flatMap((v) => v.hashtags).reduce((m, t) => ({ ...m, [t]: (m[t] || 0) + 1 }), {})).sort((a, b) => b[1] - a[1]).slice(0, 12) : [];
-  const submit = (e) => { e.preventDefault(); navigate(input.trim() ? `/search?q=${encodeURIComponent(input.trim())}` : '/search'); };
+  const removeHistory = (h) => {
+    setDiscover((d) => d && { ...d, history: d.history.filter((x) => x !== h) });
+    clearSearchHistory(h).catch(() => {});
+  };
+  const clearAll = () => {
+    setDiscover((d) => d && { ...d, history: [] });
+    clearSearchHistory().catch(() => {});
+  };
 
   return (
     <div className="mx-auto max-w-[1080px] px-4 pb-16 pt-4 lg:px-8 lg:pt-8">
-      <form onSubmit={submit} role="search" className="lg:hidden">
-        <label className="flex h-11 items-center gap-2 rounded bg-surface-2 px-3 text-fg-muted">
-          <SearchIcon size={18} />
-          <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Tìm kiếm" aria-label="Tìm kiếm" className="w-full bg-transparent text-base text-fg outline-none" autoFocus={!q} />
-          {input && <button type="button" onClick={() => { setInput(''); navigate('/search'); }} aria-label="Xoá"><X size={18} /></button>}
-        </label>
-      </form>
+      <div className="lg:hidden"><SearchField autoFocus={!q} /></div>
 
       {!q ? (
         <>
           <h1 className="mt-6 text-xl font-bold lg:mt-0 lg:text-2xl">Khám phá</h1>
-          {tags.length > 0 && (
-            <div className="no-scrollbar -mx-4 mt-4 flex gap-2 overflow-x-auto px-4 lg:mx-0 lg:flex-wrap lg:px-0">
-              {tags.map(([t]) => <Link key={t} to={`/search?q=%23${t}`} className="chip shrink-0"><Hash size={14} className="text-fg-muted" />{t}</Link>)}
-            </div>
-          )}
+          <History items={discover?.history} onRemove={removeHistory} onClear={clearAll} />
+          <TagRow title="Dành cho bạn" tags={discover?.forYouTags} />
+          <TagRow title="Xu hướng" tags={discover?.trendingTags} />
           <div className="mt-6"><Grid videos={videos} /></div>
         </>
       ) : (

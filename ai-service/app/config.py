@@ -15,9 +15,26 @@ class Settings(BaseSettings):
     whisper_model: str = "small"
     whisper_device: str = "auto"
     whisper_compute_type: str = "int8"
+    # Số beam khi giải mã. 0 = tự chọn: 1 trên CPU (nhanh gấp 2–3 lần beam 5), 5 trên GPU.
+    whisper_beam_size: int = 0
+    # Lấy mốc thời gian từng từ rồi tự chia câu phụ đề. Cần cho model fine-tune (PhoWhisper):
+    # các model này không sinh mốc thời gian nên cả video chỉ ra 1 đoạn dài → phụ đề / lồng tiếng lệch.
+    whisper_word_timestamps: bool = True
+    # Một câu phụ đề dài tối đa bao nhiêu giây / từ trước khi bị cắt
+    subtitle_max_seconds: float = 6.0
+    subtitle_max_words: int = 16
+    # Số luồng CPU cho Whisper. 0 = tự chọn theo số nhân của máy.
+    whisper_cpu_threads: int = 0
 
     # Mô hình dịch máy đa ngôn ngữ.
     translation_model: str = "facebook/nllb-200-distilled-600M"
+    # Số beam khi dịch. 0 = tự chọn: 2 trên CPU, 4 trên GPU.
+    translation_num_beams: int = 0
+
+    # Nạp sẵn Whisper + mô hình dịch lúc khởi động (chạy nền) để video đầu tiên không phải chờ nạp model.
+    preload_models: bool = True
+    # Số đoạn gửi tới edge-tts cùng lúc.
+    tts_concurrency: int = 4
 
     tts_engine: str = "edge"  # edge | none
     max_audio_seconds: int = 900

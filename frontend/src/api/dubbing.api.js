@@ -3,8 +3,9 @@ import api from './axiosClient';
 const d = (r) => r.data.data;
 
 // POST /dubbing/request -> 202 { trackId, jobId, status } | 200 AudioTrack (đã có bản dịch)
-export const requestDubbing = (videoId, targetLang, sourceLang = 'vi') =>
-  api.post('/dubbing/request', { videoId, targetLang, sourceLang }).then((r) => {
+// force=true: tạo lại bản đã xong (chỉ chủ video / admin)
+export const requestDubbing = (videoId, targetLang, sourceLang = 'vi', force = false) =>
+  api.post('/dubbing/request', { videoId, targetLang, sourceLang, ...(force ? { force: true } : {}) }).then((r) => {
     const t = d(r);
     return { ...t, trackId: t.trackId || t._id };
   });

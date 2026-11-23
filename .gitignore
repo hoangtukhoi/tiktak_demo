@@ -68,3 +68,9 @@ coverage/
 
 # Bản sao lưu trước khi gộp giao diện (không đưa lên git)
 _backup/
+
+ai-service/models/
+
+# Video mẫu tải từ Pexels + tài khoản creator (npm run seed:videos)
+backend/seed-videos/
+.seed-accounts.json

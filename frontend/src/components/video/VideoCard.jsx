@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import toast from 'react-hot-toast';
-import { BadgeCheck, BarChart3, CalendarClock, Eye, FileText, Flag, Heart, Lock, Music2, Pin, PinOff, Repeat2, Users, X } from 'lucide-react';
+import { BadgeCheck, BarChart3, CalendarClock, Eye, EyeOff, FileText, Flag, Heart, Lock, Music2, Pin, PinOff, Repeat2, Users, X } from 'lucide-react';
 import VideoPlayer, { VideoPlaceholder } from './VideoPlayer';
 import ActionButtons from './ActionButtons';
 import ShareSheet from './ShareSheet';
@@ -15,7 +15,7 @@ import VolumeControl from './VolumeControl';
 import useVideoPlayer from '../../hooks/useVideoPlayer';
 import useAuth from '../../hooks/useAuth';
 import useVideoStore from '../../store/slices/videoSlice';
-import { likeVideo, recordView, saveVideo, shareVideo, toggleRepost } from '../../api/video.api';
+import { likeVideo, notInterested, recordView, saveVideo, shareVideo, toggleRepost } from '../../api/video.api';
 import { followUser, unfollowUser } from '../../api/auth.api';
 import { errMsg } from '../../api/axiosClient';
 import { formatCount, timeAgo } from '../../utils/format';
@@ -30,10 +30,23 @@ function HeartPop({ x, y }) {
   );
 }
 
-/** Phụ đề AI: từ đang đọc rõ nét, các từ khác mờ hơn */
-function Subtitles({ text, frac }) {
-  const words = text.split(/\s+/);
-  const k = Math.min(words.length - 1, Math.floor(frac * words.length));
+/**
+ * Phụ đề AI: từ đang đọc rõ nét, các từ khác mờ hơn.
+ * Có `segments` (từng câu kèm mốc thời gian) → chỉ hiện câu đang được nói, đúng thời điểm.
+ * Bản lồng tiếng cũ không có segments → hiện cả đoạn, tô theo tỉ lệ thời gian video (frac).
+ */
+function Subtitles({ text, frac, segments, time }) {
+  let shown = text;
+  let progress = frac;
+  if (segments?.length) {
+    // Giữ câu thêm 0,3 giây sau khi nói xong cho dễ đọc
+    const cue = segments.find((s) => time >= s.start && time < s.end + 0.3);
+    if (!cue) return null;
+    shown = cue.text;
+    progress = Math.min(1, Math.max(0, (time - cue.start) / Math.max(0.2, cue.end - cue.start)));
+  }
+  const words = shown.split(/\s+/);
+  const k = Math.min(words.length - 1, Math.floor(progress * words.length));
   return (
     <p className="text-shadow mx-auto max-w-[92%] text-center text-md font-semibold leading-snug text-white">
       <span className="rounded bg-black/55 px-1.5 py-0.5 [box-decoration-break:clone]">
@@ -77,7 +90,11 @@ function RepostedBy({ users, total, self }) {
 }
 
 /** source: nơi xem (for_you | following | profile | search | direct) — dùng cho trang Phân tích */
-function VideoCard({ video: initial, active, near = true, layout = 'feed', onCommentsInline, source = 'direct' }) {
+/**
+ * onNotInterested(videoId): có → hiện nút "Không quan tâm" (feed "Dành cho bạn"); gọi sau khi ghi xong
+ * để trang chủ bỏ video khỏi danh sách.
+ */
+function VideoCard({ video: initial, active, near = true, layout = 'feed', onCommentsInline, source = 'direct', onNotInterested }) {
   const [video, setVideo] = useState(initial);
   const [hearts, setHearts] = useState([]);
   const [expanded, setExpanded] = useState(false);
@@ -172,6 +189,15 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
   const canRepost = !isOwn && !isAdmin && (video.canRepost || video.isReposted);
   const canReport = !isOwn && !isStaff; // admin / kiểm duyệt viên đã có công cụ kiểm duyệt
   const [reporting, setReporting] = useState(false);
+  // "Không quan tâm" (cả khách): không gợi ý lại video này, ít gợi ý chủ đề / tác giả này hơn
+  const dislike = onNotInterested && !isOwn ? async () => {
+    setSheet(null);
+    try {
+      await notInterested(video._id);
+      toast('Sẽ ít gợi ý video như thế này hơn');
+      onNotInterested(video._id);
+    } catch (e) { toast.error(errMsg(e)); }
+  } : undefined;
   // Mỗi tài khoản chỉ được tính 1 lượt chia sẻ / video → không tự cộng, lấy đúng số từ server
   const onShared = (method) => shareVideo(video._id, method)
     .then((r) => typeof r?.shareCount === 'number' && setVideo((v) => ({ ...v, shareCount: r.shareCount })))
@@ -216,6 +242,13 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
               <Flag size={16} />
             </button>
           )}
+          {dislike && (
+            // Trên điện thoại nằm trong bảng Chia sẻ
+            <button onClick={dislike} aria-label="Không quan tâm" title="Không quan tâm"
+              className="hidden h-9 w-9 place-items-center rounded-full bg-black/40 text-white transition-colors hover:bg-black/60 lg:grid">
+              <EyeOff size={16} />
+            </button>
+          )}
         </div>
 
         {hearts.map((h) => <HeartPop key={h.id} x={h.x} y={h.y} />)}
@@ -223,7 +256,7 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
         <AnimatePresence>
           {dub?.translatedText && (
             <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="pointer-events-none absolute inset-x-3 bottom-[168px] z-10">
-              <Subtitles text={dub.translatedText} frac={frac} />
+              <Subtitles text={dub.translatedText} frac={frac} segments={dub.segments} time={player.time} />
             </motion.div>
           )}
         </AnimatePresence>
@@ -271,8 +304,8 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
         </Modal>
       )}
       <ShareSheet video={video} open={sheet === 'share'} onClose={() => setSheet(null)} onShared={onShared}
-        onRepost={canRepost ? repost : undefined} canReport={canReport} reportOpen={reporting} onReportOpen={setReporting} />
-      <LanguageSelector video={video} open={sheet === 'dub'} onClose={() => setSheet(null)} current={dub?.targetLang} onSelect={setDub} requireAuth={requireAuth} />
+        onRepost={canRepost ? repost : undefined} canReport={canReport} reportOpen={reporting} onReportOpen={setReporting} onNotInterested={dislike} />
+      <LanguageSelector video={video} open={sheet === 'dub'} onClose={() => setSheet(null)} current={dub?.targetLang} onSelect={setDub} requireAuth={requireAuth} canRedo={isOwn || isStaff} />
     </article>
   );
 }

@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import { ChevronDown, ChevronUp, RotateCw, Search } from 'lucide-react';
 import VideoCard from '../../components/video/VideoCard';
+import InterestPicker from '../../components/feed/InterestPicker';
 import useInfiniteScroll from '../../hooks/useInfiniteScroll';
 import useAuth from '../../hooks/useAuth';
 import useVideoStore from '../../store/slices/videoSlice';
-import { getFollowingFeed, getForYouFeed } from '../../api/video.api';
+import { getFollowingFeed, getForYouFeed, getInterestStatus } from '../../api/video.api';
 import { errMsg } from '../../api/axiosClient';
 
 /** Tab trên cùng: mobile nằm trên video (chữ trắng), desktop nằm trên nền trang */
@@ -65,6 +66,22 @@ export default function Home({ tab = 'for-you' }) {
 
   useEffect(() => { setVideos([]); setHasMore(true); setActive(0); scroller.current?.scrollTo({ top: 0 }); load(true); }, [load]);
 
+  // Người mới / khách lần đầu: hỏi sở thích để feed "Dành cho bạn" hợp gu ngay từ đầu (backend quyết định có hỏi không)
+  const [asking, setAsking] = useState(false);
+  useEffect(() => {
+    if (tab !== 'for-you') return undefined;
+    let alive = true;
+    getInterestStatus().then((r) => alive && r?.shouldAsk && setAsking(true)).catch(() => {});
+    return () => { alive = false; };
+  }, [tab, isAuthenticated]);
+  const onPicked = useCallback((saved) => {
+    setAsking(false);
+    if (saved) { setHasMore(true); setActive(0); scroller.current?.scrollTo({ top: 0 }); load(true); }
+  }, [load]);
+
+  // "Không quan tâm" → bỏ video khỏi danh sách, video kế tiếp trượt lên thay chỗ
+  const hide = useCallback((id) => setVideos((list) => list.filter((v) => v._id !== id)), []);
+
   useEffect(() => {
     const root = scroller.current;
     if (!root) return;
@@ -103,7 +120,10 @@ export default function Home({ tab = 'for-you' }) {
           <div ref={scroller} className="no-scrollbar h-full snap-y snap-mandatory overflow-y-scroll overscroll-contain">
             {videos.map((v, i) => (
               <div key={v._id} data-index={i} className="h-full snap-start snap-always">
-                <VideoCard video={v} active={i === active} near={Math.abs(i - active) <= 1} source={tab === 'following' ? 'following' : 'for_you'} />
+                {/* Chỉ video đang xem + video kế tiếp có thẻ <video>: S3 chỉ chạy HTTP/1.1 nên trình duyệt chỉ mở
+                    6 kết nối / host — giữ thêm video đã lướt qua (đang tải dở) làm video thứ 3 trở đi bị treo */}
+                <VideoCard video={v} active={i === active} near={i === active || i === active + 1} source={tab === 'following' ? 'following' : 'for_you'}
+                  onNotInterested={tab === 'for-you' ? hide : undefined} />
               </div>
             ))}
             {hasMore && <div ref={sentinel} className="h-px" />}
@@ -116,6 +136,7 @@ export default function Home({ tab = 'for-you' }) {
           </div>
         )}
       </div>
+      <InterestPicker open={asking} onDone={onPicked} />
     </div>
   );
 }

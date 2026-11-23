@@ -9,9 +9,11 @@ import base64
 import logging
 import os
 import tempfile
+import threading
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from . import moderation, stt, translate, tts
@@ -91,7 +93,8 @@ async def health() -> HealthResponse:
 async def transcribe_endpoint(payload: TranscribeRequest) -> TranscribeResponse:
     audio_path = await download_audio(payload.audio_url)
     try:
-        language, duration, segments = stt.transcribe(audio_path, payload.language)
+        # Chạy trong luồng phụ: suy luận mất hàng chục giây, không được chặn /health và /moderate
+        language, duration, segments = await run_in_threadpool(stt.transcribe, audio_path, payload.language)
     except Exception as exc:
         logger.exception("Transcribe thất bại")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -113,8 +116,8 @@ async def translate_endpoint(payload: TranslateRequest) -> TranslateResponse:
         return TranslateResponse(source_lang=payload.source_lang, target_lang=payload.target_lang)
 
     try:
-        translated = translate.translate_texts(
-            [s.text for s in payload.segments], payload.source_lang, payload.target_lang
+        translated = await run_in_threadpool(
+            translate.translate_texts, [s.text for s in payload.segments], payload.source_lang, payload.target_lang
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -142,7 +145,8 @@ async def tts_endpoint(payload: TTSRequest) -> TTSResponse:
         raise HTTPException(status_code=400, detail="Không có nội dung để đọc")
 
     try:
-        audio, duration, voice = tts.synthesize(
+        audio, duration, voice = await run_in_threadpool(
+            tts.synthesize,
             [s.model_dump() for s in payload.segments],
             payload.target_lang,
             payload.total_duration,
@@ -187,6 +191,21 @@ def preload_moderation_model() -> None:
             moderation.ensure_loaded()
         except Exception as exc:
             logger.warning("Không nạp được model kiểm duyệt: %s", exc)
+
+
+def _preload_dubbing_models() -> None:
+    for name, load in (("Whisper", stt.get_model), ("mô hình dịch", translate._load)):
+        try:
+            load()
+        except Exception as exc:
+            logger.warning("Không nạp sẵn được %s: %s", name, exc)
+
+
+@app.on_event("startup")
+def preload_dubbing_models() -> None:
+    # Nạp nền để service nhận request ngay; video đầu tiên không phải chờ nạp (và tải) model
+    if get_settings().preload_models:
+        threading.Thread(target=_preload_dubbing_models, name="preload-models", daemon=True).start()
 
 
 @app.exception_handler(Exception)

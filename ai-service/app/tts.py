@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import tempfile
+import time
 from typing import List, Optional
 
 from pydub import AudioSegment
@@ -46,6 +47,21 @@ async def _synth_one(text: str, voice: str, out_path: str) -> None:
     await edge_tts.Communicate(text, voice).save(out_path)
 
 
+async def _synth_all(jobs: List[tuple], voice: str, concurrency: int, errors: List[str]) -> None:
+    """Đọc nhiều đoạn cùng lúc. Mỗi đoạn là một lượt gọi mạng tới edge-tts nên chạy tuần tự rất chậm."""
+    gate = asyncio.Semaphore(max(1, concurrency))
+
+    async def one(index: int, text: str, path: str) -> None:
+        async with gate:
+            try:
+                await _synth_one(text, voice, path)
+            except Exception as exc:  # một đoạn lỗi không làm hỏng cả bản lồng tiếng
+                errors.append(f"{type(exc).__name__}: {exc}")
+                logger.warning("Segment %s đọc lỗi: %s: %s", index, type(exc).__name__, exc)
+
+    await asyncio.gather(*(one(*job) for job in jobs))
+
+
 def _speed_up(audio: AudioSegment, rate: float) -> AudioSegment:
     """Đổi tốc độ phát mà vẫn giữ được cao độ ở mức chấp nhận được."""
     rate = max(MIN_RATE, min(MAX_RATE, rate))
@@ -71,14 +87,32 @@ def synthesize(
     timeline = AudioSegment.silent(duration=max(timeline_ms, 1000))
 
     workdir = tempfile.mkdtemp(prefix="tts-")
+    started = time.perf_counter()
     try:
+        jobs = []
+        for index, seg in enumerate(segments):
+            text = (seg.get("text") or "").strip()
+            if text:
+                jobs.append((index, text, os.path.join(workdir, f"seg_{index}.mp3")))
+        # Hàm này chạy trong luồng phụ (xem main.py) nên được phép mở vòng lặp asyncio riêng.
+        errors: List[str] = []
+        asyncio.run(_synth_all(jobs, voice, settings.tts_concurrency, errors))
+        made = sum(1 for _, _, path in jobs if os.path.exists(path) and os.path.getsize(path) > 0)
+        logger.info("Đọc xong %s/%s đoạn trong %.1fs", made, len(jobs), time.perf_counter() - started)
+        if jobs and made == 0:
+            # Không được trả về file im lặng rồi báo "hoàn tất"
+            raise RuntimeError(
+                "edge-tts không đọc được đoạn nào"
+                + (f" ({errors[0]})" if errors else "")
+                + ". Thử: pip install -U edge-tts, và kiểm tra máy có kết nối Internet."
+            )
+
         for index, seg in enumerate(segments):
             text = (seg.get("text") or "").strip()
             if not text:
                 continue
 
             part_path = os.path.join(workdir, f"seg_{index}.mp3")
-            asyncio.run(_synth_one(text, voice, part_path))
             if not os.path.exists(part_path) or os.path.getsize(part_path) == 0:
                 logger.warning("Segment %s không tạo được audio, bỏ qua", index)
                 continue

@@ -5,6 +5,8 @@ const Video = require('../models/Video');
 const Report = require('../models/Report');
 const { success, error, paginated } = require('../utils/apiResponse');
 const notificationService = require('../services/notification.service');
+const interest = require('../services/interest.service');
+const { guestIdOf, viewerOf } = require('../utils/guest');
 
 // ─── Video CRUD ───────────────────────────────────────────────────────────────
 
@@ -60,7 +62,7 @@ exports.likeVideo = async (req, res) => {
 
   // Kiểm tra video tồn tại và được phép xem TRƯỚC khi tạo Like
   // (tránh Like mồ côi khi videoId sai)
-  await videoService.getVideoById(videoId, userId, req.user.role);
+  const target = await videoService.getVideoById(videoId, userId, req.user.role);
 
   // Check if the user has already liked this video
   const existingLike = await Like.findOne({
@@ -73,6 +75,7 @@ exports.likeVideo = async (req, res) => {
     // ── Unlike ────────────────────────────────────────────────────────────────
     await existingLike.deleteOne();
     await Video.updateOne({ _id: videoId, likeCount: { $gt: 0 } }, { $inc: { likeCount: -1 } });
+    await interest.recordSignal(userId, target, 'unlike');
     return success(res, { liked: false }, 200, 'Like removed');
   }
 
@@ -91,6 +94,7 @@ exports.likeVideo = async (req, res) => {
   ).populate('userId', 'username avatarUrl isVerified');
 
   if (!video) return error(res, 'Video not found', 404);
+  await interest.recordSignal(userId, video, 'like');
 
   // Send notification to the video owner (skip if liker is the owner)
   if (String(video.userId._id) !== String(userId)) {
@@ -121,9 +125,26 @@ exports.recordView = async (req, res) => {
     completed,
     source,
     viewerId: req.user?._id,
+    guestId: guestIdOf(req),
     role: req.user?.role,
   });
   success(res, null, 200, 'View recorded');
+};
+
+/**
+ * POST /api/videos/:id/not-interested — "Không quan tâm" (tài khoản hoặc khách có X-Guest-Id)
+ * Video không được gợi ý lại; chủ đề (hashtag) và tác giả của video bị trừ điểm trong hồ sơ sở thích.
+ */
+exports.notInterested = async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) return error(res, 'Invalid video id', 400);
+  const viewer = viewerOf(req);
+  if (!viewer) return error(res, 'Cần đăng nhập hoặc gửi kèm mã khách (X-Guest-Id)', 400);
+  const video = await videoService.getVideoById(req.params.id, req.user?._id, req.user?.role);
+  if (req.user && String(video.userId?._id || video.userId) === String(req.user._id)) {
+    return error(res, 'Không áp dụng cho video của chính bạn', 400);
+  }
+  await interest.markNotInterested(viewer, video);
+  success(res, { hidden: true }, 200, 'Sẽ ít gợi ý video như thế này hơn');
 };
 
 // ─── Internal (pipeline callback) ────────────────────────────────────────────
@@ -146,7 +167,7 @@ exports.updateVideoUrls = async (req, res) => {
  */
 exports.searchVideos = async (req, res) => {
   const { q, cursor, limit } = req.query;
-  const result = await videoService.searchVideos(q, cursor, Math.min(Number(limit) || 12, 50));
+  const result = await videoService.searchVideos(q, cursor, Math.min(Number(limit) || 12, 50), viewerOf(req));
   result.videos = await videoService.removeBlocked(result.videos, req.user?._id);
   await videoService.attachViewerFlags(result.videos, req.user?._id);
   paginated(res, result.videos, { nextCursor: result.nextCursor });
@@ -179,6 +200,9 @@ exports.reportVideo = async (req, res) => {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) return error(res, 'Invalid video id', 400);
 
   const report = await videoService.reportVideo(req.params.id, req.user._id, reason, note);
+  // Đã báo cáo → không gợi ý lại video này, giảm điểm chủ đề / tác giả
+  const reported = await Video.findById(req.params.id).select('hashtags userId').lean();
+  if (reported) await interest.markNotInterested(req.user._id, reported).catch(() => {});
   success(res, report, 201, 'Report submitted');
 };
 

@@ -21,6 +21,8 @@ async function canViewVideo(videoId, user) {
 
 exports.requestDubbing = async (req, res) => {
   const { videoId, targetLang, sourceLang = 'vi' } = req.body || {};
+  // force=true: tạo lại bản lồng tiếng đã xong (VD bản cũ bị lỗi tiếng). Vẫn chỉ chủ video / admin gọi được.
+  const force = req.body?.force === true;
 
   if (!mongoose.Types.ObjectId.isValid(videoId)) return error(res, 'Invalid videoId', 400);
   if (!LANG_CODES.includes(targetLang)) {
@@ -38,7 +40,7 @@ exports.requestDubbing = async (req, res) => {
   if (video.status !== 'ready') return error(res, 'Video chưa xử lý xong', 409);
 
   const existing = await AudioTrack.findOne({ videoId, targetLang });
-  if (existing && existing.status === 'done') return success(res, existing, 200, 'Đã có bản dịch');
+  if (existing && existing.status === 'done' && !force) return success(res, existing, 200, 'Đã có bản dịch');
   if (existing && !['failed', 'done'].includes(existing.status)) {
     return success(res, { trackId: existing._id, jobId: existing.jobId, status: existing.status }, 202, 'Đang xử lý lồng tiếng');
   }

@@ -91,6 +91,9 @@ exports.runDubbingPipeline = async (audioTrackId, onProgress) => {
     await report('translating', 40, `Đang dịch sang ${langLabel(track.targetLang)}`);
     const translated = await translateSegments(stt.segments, track.sourceLang, track.targetLang);
     track.translatedText = translated.map((s) => s.translatedText).join(' ');
+    track.segments = translated
+      .filter((s) => s.translatedText)
+      .map((s) => ({ start: s.start, end: Math.max(s.end, s.start + 0.5), text: s.translatedText }));
     track.subtitleUrl = await saveSubtitle(video._id, track.targetLang, translated, 'translatedText');
     await track.save();
 

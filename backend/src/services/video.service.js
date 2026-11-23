@@ -14,6 +14,7 @@ const redis = require('../config/redis');
 const { resolveMentions, extractMentionUsernames, MAX_MENTIONS } = require('../utils/mentions');
 const privacyService = require('./privacy.service');
 const access = require('../utils/videoAccess');
+const interest = require('./interest.service');
 
 // Thời gian cache feed "For You" trong Redis (giây)
 const FEED_CACHE_TTL = Number(process.env.FEED_CACHE_TTL) || 60;
@@ -472,15 +473,15 @@ exports.updateVideoUrls = async (id, data) => {
  * @param {number} limit
  * @returns {Promise<{videos: Video[], nextCursor: string|null}>}
  */
-exports.searchVideos = async (q, cursor, limit = 12) => {
-  if (!q || !q.trim()) httpError('Search query is required', 400);
-
-  const query = {
-    $text: { $search: q.trim() },
-    ...access.publicMatch(),
-    moderationStatus: { $in: ['approved', 'pending'] },
-  };
-  return findPaged(query, cursor, limit);
+/**
+ * Tìm video: xếp theo độ liên quan × sở thích × chất lượng (search.service.js), ghi lịch sử tìm kiếm.
+ * q bắt đầu bằng "#" → ưu tiên video có đúng hashtag đó. cursor là số trang.
+ * @param {*} viewer  userId | { guestId } | null
+ */
+exports.searchVideos = async (q, cursor, limit = 12, viewer = null) => {
+  if (!q || !String(q).trim()) httpError('Search query is required', 400);
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 12, 1), 50);
+  return require('./search.service').searchVideos(viewer, String(q), pageOf(cursor), safeLimit);
 };
 
 /**
@@ -637,25 +638,29 @@ exports.getFollowingFeed = async (userId, cursor, limit = 20) => {
 };
 
 /**
- * "For You" feed: xếp hạng theo điểm tương tác có suy giảm theo thời gian.
- * Với user đã đăng nhập, video của người họ follow được nhân hệ số ưu tiên.
- *
- * Vì sắp xếp theo điểm (không theo _id) nên cursor là SỐ TRANG ("1", "2", ...),
- * khớp với cách frontend gọi (page.current). Kết quả được cache Redis 60 giây.
+ * "For You" feed cá nhân hoá — thuật toán ở recommendation.service.js (sở thích, chất lượng,
+ * độ mới, đa dạng, khám phá video mới). cursor là SỐ TRANG ("1", "2", ...), khớp cách frontend gọi.
  *
  * @param {string|undefined} userId
  * @param {string|undefined} cursor  số trang (0-based)
  * @param {number} limit
  * @returns {Promise<{videos: Object[], nextCursor: string|null}>}
  */
-exports.getForYouFeed = async (userId, cursor, limit = 20) => {
+exports.getForYouFeed = async (viewer, cursor, limit = 20) => {
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
+  // viewer: userId | { guestId } | null. require muộn để tránh vòng phụ thuộc
+  return require('./recommendation.service').getForYouFeed(viewer, pageOf(cursor), safeLimit);
+};
+
+// Thuật toán cũ (feed chung theo điểm tương tác) — giữ lại để so sánh / A-B test sau này
+exports.getForYouFeedLegacy = async (userId, cursor, limit = 20) => {
   const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
   const page = pageOf(cursor);
   const offset = page * safeLimit;
 
   // Tính điểm cho toàn bộ video khá nặng → cache kết quả từng trang 60 giây.
   // Redis lỗi thì vẫn tính trực tiếp, không làm hỏng request.
-  const cacheKey = `feed:foryou:${userId || 'guest'}:${page}:${safeLimit}`;
+  const cacheKey = `feed:legacy:${userId || 'guest'}:${page}:${safeLimit}`;
   try {
     const cached = await redis.get(cacheKey);
     if (cached) return JSON.parse(cached);
@@ -782,13 +787,13 @@ async function assertViewable(videoId, viewerId, role) {
   if (!v || v.status !== 'ready' || !(await access.canView(v, viewerId, role))) httpError('Video not found', 404);
 }
 
-exports.recordView = async (videoId, { watchTimeMs = 0, durationMs = 0, completed = false, source = 'other', viewerId = null, role } = {}) => {
+exports.recordView = async (videoId, { watchTimeMs = 0, durationMs = 0, completed = false, source = 'other', viewerId = null, guestId = null, role } = {}) => {
   // Chỉ đếm lượt xem cho video người này thật sự xem được (không đếm bản nháp, video riêng tư, đã gỡ...)
   await assertViewable(videoId, viewerId, role);
   const video = await Video.findOneAndUpdate(
     { _id: videoId, status: 'ready' },
     { $inc: { viewCount: 1 } },
-    { new: true, projection: { userId: 1, durationMs: 1 } }
+    { new: true, projection: { userId: 1, durationMs: 1, hashtags: 1 } }
   ).lean();
   if (!video) httpError('Video not found', 404);
 
@@ -799,16 +804,32 @@ exports.recordView = async (videoId, { watchTimeMs = 0, durationMs = 0, complete
   const dur = Number(video.durationMs) || Math.max(Number(durationMs) || 0, 0);
   const ratio = dur > 0 ? Math.min(1, watch / dur) : 0;
 
+  const isComplete = Boolean(completed) || ratio >= 0.9;
   await ViewEvent.create({
     videoId: video._id,
     creatorId: video.userId,
     viewerId: viewerId || null,
+    guestId: viewerId ? null : guestId || null,
     watchTimeMs: watch,
     videoDurationMs: dur,
     watchedRatio: ratio,
-    completed: Boolean(completed) || ratio >= 0.9,
+    completed: isComplete,
     source: VIEW_SOURCES.includes(source) ? source : 'other',
   });
+
+  // Feed "Dành cho bạn": thống kê chất lượng video + hồ sơ sở thích người xem
+  await Video.updateOne(
+    { _id: video._id },
+    { $inc: { 'watchStats.views': 1, 'watchStats.completes': isComplete ? 1 : 0, 'watchStats.ratioSum': isComplete ? Math.max(ratio, 0.9) : ratio } }
+  );
+  const action = interest.viewAction({ watchedRatio: ratio, watchTimeMs: watch, completed: isComplete });
+  const owner = viewerId || (guestId ? { guestId } : null);
+  if (owner && action) await interest.recordSignal(owner, video, action);
+  // Bấm vào video từ trang kết quả tìm kiếm → tín hiệu sở thích mạnh hơn + ghi vào lịch sử tìm kiếm
+  if (owner && source === 'search') {
+    await interest.recordSignal(owner, video, 'searchClick');
+    await require('./search.service').recordClick(owner, video._id);
+  }
 };
 
 /** Số báo cáo CHƯA xử lý để video tự bị gắn cờ chờ admin xem (mặc định 3) */
@@ -872,7 +893,7 @@ exports.reportVideo = async (videoId, reporterId, reason, note = '') => {
  */
 exports.toggleSave = async (videoId, userId, role) => {
   if (!mongoose.Types.ObjectId.isValid(videoId)) httpError('Invalid video id', 400);
-  await exports.getVideoById(videoId, userId, role);
+  const target = await exports.getVideoById(videoId, userId, role);
 
   const removed = await SavedVideo.findOneAndDelete({ userId, videoId });
   if (removed) {
@@ -881,6 +902,7 @@ exports.toggleSave = async (videoId, userId, role) => {
       { $inc: { saveCount: -1 } },
       { new: true, projection: { saveCount: 1 } }
     ).lean();
+    await interest.recordSignal(userId, target, 'unsave');
     return { saved: false, saveCount: v?.saveCount ?? 0 };
   }
 
@@ -893,6 +915,7 @@ exports.toggleSave = async (videoId, userId, role) => {
     return { saved: true, saveCount: v?.saveCount ?? 0 };
   }
   const v = await Video.findByIdAndUpdate(videoId, { $inc: { saveCount: 1 } }, { new: true, projection: { saveCount: 1 } }).lean();
+  await interest.recordSignal(userId, target, 'save');
   return { saved: true, saveCount: v?.saveCount ?? 0 };
 };
 
@@ -963,9 +986,10 @@ exports.recordShare = async (videoId, { userId = null, method = 'other', ip = nu
   const video = await Video.findOneAndUpdate(
     { _id: videoId, status: 'ready' },
     { $inc: { shareCount: 1 } },
-    { new: true, projection: { userId: 1, shareCount: 1 } }
+    { new: true, projection: { userId: 1, shareCount: 1, hashtags: 1 } }
   ).lean();
   if (!video) httpError('Video not found', 404);
+  if (userId) await interest.recordSignal(userId, video, 'share');
   if (!userId || String(userId) !== String(video.userId)) {
     await ShareEvent.create({
       videoId: video._id,

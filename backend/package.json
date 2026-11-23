@@ -12,6 +12,8 @@
     "retranscode": "node src/scripts/retranscode.js",
     "seed:analytics": "node src/scripts/seedAnalytics.js",
     "bot": "node src/scripts/bot.js",
+    "seed:videos": "node src/scripts/seedVideos.js",
+    "rebuild:reco": "node src/scripts/rebuildRecommendation.js",
     "test": "jest",
     "test:coverage": "jest --coverage",
     "test:unit": "jest --selectProjects unit",

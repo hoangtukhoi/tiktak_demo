@@ -64,7 +64,7 @@ exports.authLimiter = rateLimit({
 
 exports.uploadLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
-  max: 20,
+  max: Number(process.env.UPLOAD_RATE_LIMIT) || 20,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Bạn đã tải lên quá nhiều video, thử lại sau' },

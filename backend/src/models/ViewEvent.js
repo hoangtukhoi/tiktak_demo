@@ -11,6 +11,8 @@ const viewEventSchema = new mongoose.Schema(
     videoId: { type: mongoose.Schema.Types.ObjectId, ref: 'Video', required: true },
     creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }, // chủ video
     viewerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }, // null = khách
+    // Khách có mã X-Guest-Id (feed "Dành cho bạn" biết khách đã xem video nào); không có → null
+    guestId: { type: String, default: null, maxlength: 64 },
     watchTimeMs: { type: Number, min: 0, default: 0 },
     videoDurationMs: { type: Number, min: 0, default: 0 },
     watchedRatio: { type: Number, min: 0, max: 1, default: 0 }, // 0..1, đã xem bao nhiêu % video
@@ -27,6 +29,9 @@ const viewEventSchema = new mongoose.Schema(
 viewEventSchema.index({ creatorId: 1, createdAt: -1 });
 viewEventSchema.index({ videoId: 1, createdAt: -1 });
 viewEventSchema.index({ createdAt: -1 });
+// Feed "Dành cho bạn": video người này đã xem gần đây → đẩy xuống cuối
+viewEventSchema.index({ viewerId: 1, createdAt: -1 });
+viewEventSchema.index({ guestId: 1, createdAt: -1 }, { partialFilterExpression: { guestId: { $type: 'string' } } });
 const TTL_SECONDS = 400 * 24 * 3600;
 viewEventSchema.index({ createdAt: 1 }, { expireAfterSeconds: TTL_SECONDS });
 

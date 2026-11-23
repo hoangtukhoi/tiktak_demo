@@ -1,14 +1,27 @@
 const authService = require('../services/auth.service');
+const interest = require('../services/interest.service');
+const { resetFeed } = require('../services/recommendation.service');
+const { rawGuestId } = require('../utils/guest');
 const { success } = require('../utils/apiResponse');
+
+/** Khách vừa đăng nhập / đăng ký → gộp sở thích đã học khi còn là khách vào tài khoản */
+async function adoptGuestProfile(req, userId) {
+  const guestId = rawGuestId(req);
+  if (!guestId || !userId) return;
+  await interest.mergeGuest(guestId, userId);
+  await resetFeed(userId);
+}
 
 exports.register = async (req, res) => {
   const { username, email, password } = req.body;
   const result = await authService.register(username, email, password);
+  await adoptGuestProfile(req, result.user?._id);
   success(res, result, 201, 'Đăng ký thành công');
 };
 exports.login = async (req, res) => {
   const { email, password } = req.body;
   const result = await authService.login(email, password);
+  await adoptGuestProfile(req, result.user?._id);
   success(res, result, 200, 'Đăng nhập thành công');
 };
 exports.refresh = async (req, res) => {
@@ -86,7 +99,9 @@ exports.googleExchange = async (req, res) => {
   // GETDEL: lấy và xoá trong 1 lệnh → mỗi code chỉ đổi được đúng 1 lần
   const raw = await redis.getdel(`oauth:code:${code}`);
   if (!raw) return res.status(401).json({ success: false, message: 'Mã đăng nhập đã hết hạn, hãy thử lại' });
-  return success(res, JSON.parse(raw), 200, 'Đăng nhập Google thành công');
+  const result = JSON.parse(raw);
+  await adoptGuestProfile(req, result.user?._id);
+  return success(res, result, 200, 'Đăng nhập Google thành công');
 };
 
 exports.googleStatus = (req, res) => success(res, { enabled: googleEnabled });

@@ -1,5 +1,6 @@
 import axios from 'axios';
 import useAuthStore from '../store/slices/authSlice';
+import { guestHeaders } from '../utils/guest';
 
 export const API_URL = import.meta.env.VITE_API_URL || '/api';
 export const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
@@ -12,6 +13,8 @@ if (USE_MOCK) api.defaults.adapter = (cfg) => import('./mock').then((m) => m.def
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('accessToken');
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  // Khách: gửi mã khách để feed học sở thích (đăng nhập / đăng ký cũng gửi → backend gộp vào tài khoản)
+  Object.assign(config.headers, guestHeaders(token));
   return config;
 });
 
@@ -28,6 +31,20 @@ const refreshTokens = () => {
     })
     .finally(() => { refreshing = null; });
   return refreshing;
+};
+
+/**
+ * Access token còn hạn ít nhất `minSeconds` giây; sắp hết hạn thì làm mới trước.
+ * Dùng cho nơi không đi qua axios (EventSource) nên không được tự làm mới khi gặp 401.
+ */
+export const getFreshAccessToken = async (minSeconds = 60) => {
+  const token = localStorage.getItem('accessToken') || '';
+  let exp = 0;
+  try {
+    exp = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp || 0;
+  } catch { /* token hỏng → coi như hết hạn */ }
+  if (exp * 1000 - Date.now() > minSeconds * 1000 || !localStorage.getItem('refreshToken')) return token;
+  try { return await refreshTokens(); } catch { return token; }
 };
 
 api.interceptors.response.use(

@@ -18,6 +18,15 @@ jest.mock('../../../src/models/SavedVideo', () => ({ ...model(), findOneAndDelet
 jest.mock('../../../src/models/Repost', () => ({ ...model(), findOneAndDelete: jest.fn() }));
 jest.mock('../../../src/models/Block', () => ({ ...model(), exists: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../../src/models/ShareEvent', () => ({ ...model(), SHARE_METHODS: jest.requireActual('../../../src/models/ShareEvent').SHARE_METHODS }));
+// Hồ sơ sở thích (feed cá nhân hoá) có test tích hợp riêng — ở đây chỉ chặn ghi DB
+jest.mock('../../../src/services/interest.service', () => ({
+  ...jest.requireActual('../../../src/services/interest.service'),
+  recordSignal: jest.fn(() => Promise.resolve()),
+}));
+jest.mock('../../../src/services/search.service', () => ({
+  ...jest.requireActual('../../../src/services/search.service'),
+  recordClick: jest.fn(() => Promise.resolve()),
+}));
 
 const mongoose = require('mongoose');
 const Video = require('../../../src/models/Video');
@@ -122,14 +131,14 @@ describe('Phân trang getUserVideos / searchVideos', () => {
     test.each([[undefined], [''], ['   '], ['\n\t']])('từ khoá rỗng %p → 400', async (q) => {
       await rejectsWith(service.searchVideos(q), 400);
     });
-    test('trim từ khoá, chỉ tìm video công khai đã sẵn sàng', async () => {
-      Video.find.mockReturnValue(queryChain([]));
-      await service.searchVideos('  bún bò  ');
-      expect(Video.find.mock.calls[0][0]).toMatchObject({
-        $text: { $search: 'bún bò' },
-        status: 'ready',
-        isPrivate: false,
-      });
+    test('chuyển sang search.service: số trang từ cursor, limit kẹp 1..50, kèm người tìm', async () => {
+      const searchService = require('../../../src/services/search.service');
+      const spy = jest.spyOn(searchService, 'searchVideos').mockResolvedValue({ videos: [], nextCursor: null });
+      await service.searchVideos('  bún bò  ', '2', 999, VIEWER);
+      expect(spy).toHaveBeenCalledWith(VIEWER, '  bún bò  ', 2, 50);
+      await service.searchVideos('bún', undefined, 0);
+      expect(spy).toHaveBeenLastCalledWith(null, 'bún', 0, 12);
+      spy.mockRestore();
     });
   });
 });

@@ -7,6 +7,81 @@ Mỗi lần làm thêm, thêm một mục ngày mới theo mẫu ở cuối file
 
 ---
 
+## 21/11/2026 (Thứ Bảy)
+
+### Tool tải + đăng video mẫu (100 video, 10 chủ đề)
+- `npm run seed:videos` (`backend/src/scripts/seedVideos.js`): tải video miễn phí bản quyền từ **Pixabay** (Pexels đã ngừng cấp key mới, vẫn hỗ trợ nếu có sẵn key), video ngang tự cắt giữa thành khung dọc 720x1280 bằng ffmpeg, rồi đăng qua API thật (`POST /api/upload`) → chạy đúng luồng transcode.
+- 10 chủ đề: du lịch, ẩm thực, thú cưng, thể thao, thiên nhiên, công nghệ, thời trang, âm nhạc, xe cộ, đời sống. Mỗi chủ đề 1 tài khoản creator riêng (lưu `backend/.seed-accounts.json`). Mỗi video có tiêu đề, mô tả tiếng Việt, 8–12 hashtag (tag chủ đề + tag xoay vòng + 1–2 tag gốc của Pixabay + #fyp/#xuhuong), ghi công tác giả.
+- Chạy lại an toàn: trạng thái tải/đăng lưu ở `backend/seed-videos/manifest.json`. Tuỳ chọn `download` / `upload`, `--per-topic`, `--topics`, `--no-crop`... (`--help`).
+- Cần `PIXABAY_API_KEY` trong `backend/.env`. Đã đăng đủ 100/100 video lên DB.
+- Lỗi gặp khi chạy: (1) tải bị treo vì `fetch` không có thời gian chờ → thêm timeout (tìm 20 giây, tải 3 phút); (2) nodemon restart backend mỗi lần tool ghi file `.json` trong `backend/` → thêm `backend/nodemon.json` (chỉ theo dõi `src/`, bỏ `src/scripts/`), tool tự chờ + thử lại khi backend đang khởi động lại; (3) giới hạn 20 upload/giờ → đọc được từ `UPLOAD_RATE_LIMIT` trong `.env`.
+
+### Feed "Dành cho bạn" cá nhân hoá — giai đoạn 1
+Trước đây mọi người thấy cùng một feed (xếp theo like/view/comment + giảm theo thời gian), không dùng thời gian xem, không loại video đã xem. Giờ feed chạy theo 3 bước: lấy ứng viên → chấm điểm cá nhân → xếp lại.
+- **Hồ sơ sở thích** (`models/UserInterest.js`, `services/interest.service.js`): mỗi tương tác cộng/trừ điểm cho hashtag của video và cho tác giả — xem hết +3, xem ≥ 50% +1, lướt qua < 2 giây −1, thích +2, lưu +4, chia sẻ +5, bình luận +3, theo dõi +5 (tác giả); bỏ thích / bỏ lưu / bỏ theo dõi thì trừ lại. Điểm cũ giảm × 0.98/ngày; hồ sơ mới (< 20 tín hiệu) học nhanh gấp đôi; bỏ qua tag chung chung (#fyp, #xuhuong, #viral...) và tương tác với video của chính mình. Đã nối vào: lượt xem, thích, lưu, chia sẻ, bình luận (trừ bình luận bị chặn), theo dõi / bỏ theo dõi.
+- **Chất lượng video** (`Video.watchStats`: số lượt xem có ghi thời gian, số lượt xem hết, tổng tỉ lệ đã xem — cập nhật trong `recordView`): chấm bằng tỉ lệ (xem hết/lượt xem, thích/lượt xem, lưu+chia sẻ+bình luận/lượt xem) có làm mượt Bayes → video ít lượt xem không được điểm ảo, video cũ nhiều like không còn luôn thắng.
+- **Điểm** (`services/recommendation.service.js`): có hồ sơ (≥ 3 tín hiệu) = 0.45·hợp sở thích + 0.30·chất lượng + 0.15·độ mới + 0.10·thân với tác giả (đang theo dõi = tối đa); khách / người mới = 0.60·chất lượng + 0.30·độ mới + 0.10·tác giả.
+- **Ứng viên**: 300 video mới nhất + 200 video nhiều tương tác + 300 video có hashtag hợp 15 sở thích mạnh nhất + 100 video của người đang theo dõi.
+- **Xếp lại**: không 2 video cùng tác giả liền nhau; mỗi 10 video tối đa 4 video cùng chủ đề; vị trí khám phá dành cho video mới (< 20 lượt xem, < 7 ngày) — hồ sơ còn mới 3/10 vị trí, quen rồi (≥ 50 tín hiệu) 1/10. Video đã xem trong 7 ngày và video của chính mình xuống cuối (không bỏ hẳn vì kho video còn ít).
+- **Phân trang theo phiên**: trang 0 tính sẵn danh sách tối đa 400 id đã xếp hạng, lưu Redis `feed:foryou:<userId|guest>` (30 phút); các trang sau cắt từ danh sách → không lặp / sót khi điểm thay đổi giữa 2 lần cuộn; hết danh sách thì tính đợt tiếp. Trang 0 dùng lại danh sách nếu mới tính trong `FEED_CACHE_TTL` (60 giây). API và frontend không đổi (cursor vẫn là số trang).
+- Thuật toán cũ giữ lại ở `videoService.getForYouFeedLegacy` để so sánh / A-B test sau này.
+- `npm run rebuild:reco` (`scripts/rebuildRecommendation.js`): dựng lại `watchStats` và hồ sơ sở thích từ lịch sử có sẵn (ViewEvent, Like, SavedVideo, ShareEvent, Comment, Follow), áp theo đúng thứ tự thời gian; `--dry-run` để xem trước. Đã chạy trên DB: 34 video có lượt xem, 6 hồ sơ, 131 tín hiệu.
+- Index mới `ViewEvent { viewerId, createdAt }` (tra video đã xem).
+- Test: `tests/integration/recommendation.int.test.js` (8 test: ghi hồ sơ, thống kê xem, feed khác nhau theo sở thích, video đã xem xuống cuối, không 2 video cùng tác giả liền nhau, video mới được chèn vào vị trí khám phá, phân trang không trùng/sót); 18 test feed cũ vẫn qua. Test unit `video.service.test.js` mock thêm `interest.service` (không có DB thật → bị treo). Toàn bộ 857 test qua.
+- Kiểm tra trên dữ liệu thật: feed khách xen kẽ đủ 10 chủ đề; feed của @alice_dev (thích ẩm thực) có 4/10 video ẩm thực ở đầu, còn lại là âm nhạc + vị trí khám phá.
+
+### Feed "Dành cho bạn" — giai đoạn 2: cold start
+- **Màn hình "Bạn thích xem gì?"** (`frontend/src/components/feed/InterestPicker.jsx`, hiện ở trang chủ tab "Dành cho bạn"): chọn chủ đề trong 10 chủ đề (`backend/src/utils/topics.js`) → mỗi hashtag của chủ đề được cộng sẵn +5 trong hồ sơ, feed tính lại ngay. Backend quyết định có hỏi hay không (`GET /api/feed/interests` → `shouldAsk`: chưa từng chọn / bỏ qua và < 3 tương tác) nên người mới đăng ký và khách lần đầu đều được hỏi, chọn hoặc bỏ qua rồi thì không hỏi lại. API: `GET /api/feed/topics`, `POST /api/feed/interests { topics }` (mảng rỗng = bỏ qua).
+- Người mới đã chọn chủ đề (chưa có tương tác nào) được tính là có hồ sơ → feed dùng điểm hợp sở thích ngay.
+- **Hồ sơ cho khách**: frontend tạo mã khách ngẫu nhiên (`frontend/src/utils/guest.js`, localStorage) và gửi header `X-Guest-Id` khi chưa đăng nhập (axios + `recordView`). Backend lưu hồ sơ khách ở collection `GuestInterest` (tự xoá sau 30 ngày không hoạt động), lượt xem của khách ghi `ViewEvent.guestId` để biết khách đã xem gì. Khách không có mã (chặn localStorage) vẫn dùng feed chung như cũ.
+- **Gộp hồ sơ khi đăng nhập / đăng ký / đăng nhập Google**: sở thích, tác giả yêu thích, video đã ẩn của khách được cộng vào tài khoản, hồ sơ khách bị xoá, feed của tài khoản tính lại (`interest.mergeGuest`, `auth.controller`).
+- **Khách / người mới chưa có sở thích**: mỗi 10 video tối đa 2 video cùng chủ đề (trước là 4) → lướt 10 video đầu đã thấy gần đủ các chủ đề.
+- **"Không quan tâm"** (`POST /api/videos/:id/not-interested`, tài khoản hoặc khách có mã): hashtag của video −5, tác giả −3, video vào danh sách ẩn (`hidden`, 300 video gần nhất) → không bao giờ gợi ý lại. Frontend: nút con mắt gạch chéo cạnh nút báo cáo (máy tính) / mục "Không quan tâm" trong bảng Chia sẻ (điện thoại), chỉ ở feed "Dành cho bạn"; bấm xong video biến khỏi danh sách, video sau trượt lên. Báo cáo video cũng ẩn video đó khỏi feed của người báo cáo.
+- **Nhóm lượt xem cho video mới** (`services/videoPool.service.js`, `jobs/videoPool.job.js`, trường `Video.poolLevel`): video mới ở nhóm 0, được chèn vào vị trí khám phá cho tới khi đủ 50 lượt xem → so điểm chất lượng với mặt bằng chung (trung vị các video ≥ 20 lượt xem): đạt ≥ 95% → nhóm 1 (tiếp tục khám phá tới 500 lượt) → nhóm 2 (5000) → nhóm 3; không đạt → −1 (dừng đẩy, điểm feed −0.15). Job chạy trong tiến trình API mỗi 10 phút (`VIDEO_POOL_INTERVAL_MIN`), ngưỡng đổi bằng `POOL_STEPS` (worker không kết nối MongoDB nên không đặt ở worker).
+- Test: `tests/integration/recommendationColdStart.int.test.js` (13 test: chủ đề, hỏi / bỏ qua / chọn sở thích, chọn "Xe cộ" → video xe lên đầu ngay, giới hạn 2/10 cho khách, hồ sơ khách + mã sai định dạng, gộp khi đăng nhập, "Không quan tâm" + quyền, báo cáo ẩn video, xét nhóm lượt xem, video dừng đẩy xếp sau); toàn bộ 870 test backend qua. Frontend build thành công; kiểm tra trên backend thật: `/feed/topics`, `shouldAsk` (khách có mã → có, không mã → không), feed khách xen kẽ chủ đề, job xét nhóm chạy không lỗi.
+- Chưa thử giao diện trên trình duyệt (màn hình chọn sở thích, nút "Không quan tâm").
+
+### Tìm kiếm cá nhân hoá — giai đoạn 3
+Trước đây kết quả tìm video xếp theo thời gian đăng (không theo độ liên quan), không có lịch sử, trang Khám phá tự đếm hashtag từ 20 video của feed.
+- **Xếp hạng kết quả** (`services/search.service.js`): điểm = độ liên quan × (1 + 0.3·hợp sở thích + 0.3·chất lượng) + 0.1·độ mới. Độ liên quan = điểm `$text` / điểm cao nhất; video có đúng hashtag đang tìm = 1 (gõ "#tag") hoặc 0.9 (gõ "tag"). Từ khoá nhiều chữ khớp hashtag viết liền ("bún bò" → #búnbò). Cùng từ khoá, người thích ẩm thực và người thích xe thấy thứ tự khác nhau. Video đã bấm "Không quan tâm" không hiện. Danh sách đã xếp lưu Redis 60 giây theo (người tìm, từ khoá) → phân trang không trùng / sót.
+- Lỗi phát hiện khi thử trên dữ liệu thật: chỉ mục `$text` của MongoDB bỏ qua dấu nên "#meo" khớp cả tiêu đề "**Mẹo** công nghệ hay" → khi gõ "#tag" mà có video mang đúng hashtag, video chỉ khớp chữ bị giảm nửa độ liên quan.
+- **Lịch sử tìm kiếm** (model `SearchLog`, tự xoá sau 180 ngày; tài khoản theo `userId`, khách theo `guestId`): ghi mỗi lượt tìm mới (bỏ qua tìm lại cùng từ khoá trong 10 phút), số kết quả, video được bấm vào từ trang kết quả (trong 30 phút). Từ khoá được chuẩn hoá Unicode NFC (bộ gõ tổ hợp gửi "ở" thành "o" + dấu → vẫn gộp đúng).
+- **Học sở thích từ tìm kiếm**: từ khoá trùng hashtag của 20 kết quả đầu → hashtag đó +2; bấm vào video từ trang kết quả (lượt xem `source = "search"`) → hashtag của video +3, tác giả +1.
+- **API** (`/api/search`, tài khoản hoặc khách có mã): `GET /history` (10 từ khoá gần nhất, không trùng), `DELETE /history?q=` (xoá 1 / xoá hết — chỉ ẩn khỏi lịch sử, vẫn tính vào thống kê), `GET /suggest?q=` (lịch sử khớp + từ khoá nhiều người khác nhau tìm trong 30 ngày + hashtag bắt đầu bằng chữ đang gõ kèm số video), `GET /discover` (lịch sử + hashtag hợp sở thích + hashtag xu hướng 7 ngày, bỏ tag chung chung như #fyp).
+- **Frontend**: ô tìm kiếm mới có gợi ý (`components/search/SearchField.jsx`) dùng cho sidebar máy tính và trang Tìm kiếm trên điện thoại — bấm vào ô trống hiện "Tìm kiếm gần đây" (có nút xoá từng mục), gõ chữ hiện gợi ý (chờ 200 ms sau phím cuối), phím ↑/↓/Enter/Esc. Trang Khám phá: "Tìm kiếm gần đây" (+ "Xoá tất cả"), hàng hashtag "Dành cho bạn" và "Xu hướng". Tìm video giữ dấu "#" (trước đây bị bỏ) để backend biết đang tìm theo hashtag.
+- Test: `tests/integration/search.int.test.js` (13 test: xếp hạng theo sở thích, hashtag nhiều chữ, "#meo" ưu tiên đúng hashtag, phân trang, ẩn video "Không quan tâm", học từ từ khoá + lượt bấm, lịch sử + xoá, NFC, lịch sử khách, gợi ý, khám phá); test unit `searchVideos` sửa theo logic mới. Toàn bộ 883 test backend qua, frontend build thành công. Thử trên backend thật: gợi ý "du" → #dulich (8 video), khám phá ra hashtag xu hướng, "biển" ra 8 video, "#meo" đúng thứ tự (dữ liệu thử đã xoá).
+- Chưa thử giao diện trên trình duyệt (ô gợi ý, trang Khám phá).
+
+### Lỗi: từ video thứ 3 trong feed không phát được
+- Đã loại trừ phía server: mọi URL trong feed (cả feed khách lẫn feed cá nhân hoá của tài khoản) đều tải được (HTTP 206), file chuẩn H.264 720x1280 (ffprobe).
+- Nguyên nhân nghi ngờ (chưa tái hiện được trên trình duyệt): S3 (`s3.ap-southeast-2.amazonaws.com`) chỉ chạy **HTTP/1.1** (đã kiểm tra ALPN) và mọi file dùng chung 1 host (URL kiểu path-style) → trình duyệt chỉ mở 6 kết nối cùng lúc. Feed giữ 3 thẻ `<video>` (trước / đang xem / sau); video đã lướt qua vẫn giữ kết nối tải dở, cộng ảnh bìa → hết kết nối, video thứ 3 trở đi bị treo.
+- Sửa: `frontend/src/pages/Home/index.jsx` chỉ tạo thẻ `<video>` cho video đang xem + video kế tiếp; video đã lướt qua bị gỡ thẻ → hủy phần đang tải, trả kết nối.
+- Nếu vẫn lỗi: đưa video qua CloudFront (HTTP/2, nhiều luồng trên 1 kết nối, gần người xem hơn) hoặc đổi URL sang kiểu virtual-hosted (`bucket.s3.region.amazonaws.com`) để mỗi bucket là 1 host riêng.
+
+### Còn tồn đọng
+- Thử giao diện giai đoạn 2–3 trên trình duyệt: màn hình chọn sở thích, nút "Không quan tâm", ô gợi ý tìm kiếm, trang Khám phá.
+- Xác nhận lỗi "video thứ 3 không phát" đã hết sau khi giảm số thẻ `<video>`.
+- Bot (`npm run bot`) đang xem video ngẫu nhiên → chưa thể hiện được hiệu quả cá nhân hoá; nên cho mỗi bot "gu" riêng theo `PERSONAS`.
+- Ghi hồ sơ sở thích là đọc–sửa–ghi: 2 tương tác cùng lúc của 1 người có thể làm mất 1 tín hiệu (chấp nhận được ở quy mô hiện tại).
+
+## 13/11/2026 (Thứ Sáu)
+
+### Lồng tiếng chậm sau khi gắn PhoWhisper — tăng tốc ai-service
+- `/tts` là `async def` nhưng bên trong gọi `asyncio.run` → báo lỗi "cannot be called from a running event loop". Ba endpoint `/transcribe`, `/translate`, `/tts` giờ chạy trong luồng phụ (`run_in_threadpool`): sửa lỗi trên, đồng thời không còn chặn `/health` và `/moderate/comments` trong lúc xử lý video.
+- Whisper trên CPU: beam 5 → 1 (`AI_WHISPER_BEAM_SIZE`), tắt `condition_on_previous_text`, chỉ cho thử lại 1 lần khi kết quả bị nghi lỗi (mặc định tới 6 lần), số luồng theo số nhân (`AI_WHISPER_CPU_THREADS`).
+- NLLB trên CPU: beam 4 → 2 (`AI_TRANSLATION_NUM_BEAMS`), chặn độ dài sinh ra theo độ dài câu gốc, gom lô theo độ dài, `inference_mode`.
+- edge-tts: đọc 4 đoạn cùng lúc (`AI_TTS_CONCURRENCY`) thay vì từng đoạn một.
+- Nạp sẵn Whisper + NLLB lúc khởi động, chạy nền (`AI_PRELOAD_MODELS`). Log thời gian từng bước ("Nhận dạng xong… mất Xs", "Dịch xong…", "Đọc xong…") để biết bước nào chậm.
+- Chưa đo được trên máy thật (ai-service đang tắt lúc kiểm tra); mới chạy thử luồng xử lý bằng model giả.
+- ai-service tự thoát không báo lỗi lúc nạp NLLB (nghi hết RAM: bản PyTorch cần 3–5 GB) → `translate.py` hỗ trợ thêm bản CTranslate2 int8 (~0,7 GB RAM): đặt `AI_TRANSLATION_MODEL` là repo Hub có chữ "ct2" hoặc thư mục có `model.bin`. Đã so khớp token đầu ra CT2 với PyTorch trên model nhỏ tự tạo; chưa chạy với NLLB thật.
+- `docker-compose.yml`: ai-service chuyển sang profile `ai` (không tự chạy cùng `docker compose up`) vì chạy trong WSL làm hết RAM; mặc định chạy trực tiếp trên Windows.
+
+### Phụ đề / lồng tiếng lệch thời gian với PhoWhisper
+- Nguyên nhân 1: PhoWhisper (fine-tune) không sinh mốc thời gian → cả video chỉ ra 1 đoạn dài. `stt.py` bật `word_timestamps`, tự chia câu theo dấu câu / khoảng ngừng / độ dài (`split_words`, cấu hình `AI_WHISPER_WORD_TIMESTAMPS`, `AI_SUBTITLE_MAX_SECONDS`, `AI_SUBTITLE_MAX_WORDS`).
+- Nguyên nhân 2: giao diện không dùng mốc thời gian, chỉ tô chữ theo tỉ lệ thời lượng video. `AudioTrack.segments` lưu từng câu dịch kèm start/end; `VideoCard` hiện đúng câu đang nói. Bản lồng tiếng cũ (không có segments) vẫn hiện kiểu cũ → cần bấm "Tạo lại".
+- Thêm nút "Tạo lại" bản lồng tiếng (`force: true` ở `POST /dubbing/request`, chỉ chủ video / admin), nâng `edge-tts` lên bản 7 (bản 6.1.12 bị từ chối kết nối → file im lặng), `/tts` báo lỗi khi không đọc được đoạn nào, SSE tiến trình upload lấy token còn hạn (tránh 401).
+- Chưa chạy với PhoWhisper thật: mốc thời gian từng từ của model này chính xác đến đâu cần kiểm tra trên máy.
+
 ## 12/11/2026 (Thứ Năm)
 
 ### Kiểm duyệt bình luận bằng model NLP — 3 mức

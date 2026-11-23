@@ -42,6 +42,18 @@ const videoSchema = new mongoose.Schema(
     shareCount: { type: Number, default: 0 },
     saveCount: { type: Number, default: 0 },
     repostCount: { type: Number, default: 0 },
+    // Thống kê thời gian xem (không tính chủ video tự xem) — feed "Dành cho bạn" dùng để chấm chất lượng:
+    // views = số lượt xem có ghi thời gian, completes = số lượt xem hết, ratioSum = tổng tỉ lệ đã xem (0..1)
+    watchStats: {
+      views: { type: Number, default: 0 },
+      completes: { type: Number, default: 0 },
+      ratioSum: { type: Number, default: 0 },
+    },
+    // Nhóm lượt xem cho video mới (cold start): 0 → 1 → 2 → 3 (đã qua thử nghiệm), −1 = dừng đẩy.
+    // Video ở nhóm 0/1 chưa đủ lượt xem của nhóm được chèn vào vị trí khám phá của feed;
+    // đủ lượt xem thì job (jobs/videoPool.job.js) so chất lượng với mặt bằng chung để lên / dừng.
+    poolLevel: { type: Number, default: 0, min: -1, max: 3 },
+    poolUpdatedAt: { type: Date, default: null },
     // Người được tag trong mô tả video (@username)
     mentions: [
       {

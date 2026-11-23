@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import toast from 'react-hot-toast';
-import { Copy, Flag, Mail, Repeat2, Send } from 'lucide-react';
+import { Copy, EyeOff, Flag, Mail, Repeat2, Send } from 'lucide-react';
 import Modal from '../common/Modal';
 import Button from '../common/Button';
 import ReportDialog from '../common/ReportDialog';
@@ -18,7 +18,7 @@ const TARGETS = [
  * onShared(method): gọi sau mỗi lần chia sẻ (VideoCard ghi lượt chia sẻ — mỗi tài khoản chỉ tính 1 lần / video)
  * onRepost: có thì hiện nút Đăng lại; canReport: hiện nút Báo cáo (ẩn với video của mình / admin)
  */
-export default function ShareSheet({ video, open, onClose, onShared, onRepost, canReport = true, reportOpen, onReportOpen }) {
+export default function ShareSheet({ video, open, onClose, onShared, onRepost, canReport = true, reportOpen, onReportOpen, onNotInterested }) {
   const { requireAuth } = useAuth();
   const [reportingLocal, setReportingLocal] = useState(false);
   const reporting = reportOpen ?? reportingLocal;
@@ -45,7 +45,7 @@ export default function ShareSheet({ video, open, onClose, onShared, onRepost, c
               </a>
             ))}
           </div>
-          {(onRepost || canReport) && (
+          {(onRepost || canReport || onNotInterested) && (
             <div className="space-y-2">
               {onRepost && (
                 <button onClick={onRepost} aria-pressed={!!video.isReposted}
@@ -53,6 +53,14 @@ export default function ShareSheet({ video, open, onClose, onShared, onRepost, c
                   <Repeat2 size={18} strokeWidth={1.9} className="text-brand-text" />
                   <span className="flex-1">{video.isReposted ? 'Huỷ đăng lại' : 'Đăng lại'}</span>
                   <span className="text-xs font-normal text-fg-muted">{video.isReposted ? 'Người theo dõi sẽ không thấy nữa' : 'Hiện cho người theo dõi bạn'}</span>
+                </button>
+              )}
+              {onNotInterested && (
+                <button onClick={onNotInterested}
+                  className="flex w-full items-center gap-3 rounded border border-line px-4 py-3 text-left text-sm font-semibold hover:bg-surface-2">
+                  <EyeOff size={18} strokeWidth={1.75} className="text-fg-muted" />
+                  <span className="flex-1">Không quan tâm</span>
+                  <span className="text-xs font-normal text-fg-muted">Ít gợi ý video như này hơn</span>
                 </button>
               )}
               {canReport && (

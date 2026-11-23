@@ -17,6 +17,7 @@ const { success, error, paginated } = require('../utils/apiResponse');
 const escapeRegex = require('../utils/escapeRegex');
 const Block = require('../models/Block');
 const privacyService = require('../services/privacy.service');
+const interest = require('../services/interest.service');
 const sharp = require('sharp');
 const storageService = require('../services/storage.service');
 const { updateProfileSchema, normalizeLinks } = require('../validators/user.validator');
@@ -652,6 +653,7 @@ exports.followUser = async (req, res) => {
     }
     await Follow.create({ followerId: req.user._id, followingId: targetUser._id });
     FollowEvent.create({ followerId: req.user._id, followingId: targetUser._id, action: 'follow' }).catch(() => {});
+    await interest.recordSignal(req.user._id, { userId: targetUser._id }, 'follow');
 
     await User.updateOne({ _id: req.user._id }, { $inc: { followingCount: 1 } });
     await User.updateOne({ _id: targetUser._id }, { $inc: { followerCount: 1 } });
@@ -681,6 +683,7 @@ exports.unfollowUser = async (req, res) => {
     const { deletedCount } = await Follow.deleteOne({ followerId: req.user._id, followingId: targetUser._id });
     if (deletedCount) {
       FollowEvent.create({ followerId: req.user._id, followingId: targetUser._id, action: 'unfollow' }).catch(() => {});
+      await interest.recordSignal(req.user._id, { userId: targetUser._id }, 'unfollow');
       // Không chặn "> 0": mỗi lần xoá thành công luôn ứng với 1 lần tạo thành công (+1)
       await User.updateOne({ _id: req.user._id }, { $inc: { followingCount: -1 } });
       await User.updateOne({ _id: targetUser._id }, { $inc: { followerCount: -1 } });

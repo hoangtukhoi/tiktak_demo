@@ -82,10 +82,16 @@ services:
 
   # ─────────────────────────────────────────
   # AI service (FastAPI: Whisper + NLLB-200 + edge-tts) — lồng tiếng
-  # Lần đầu build lâu (~2 GB) và tải model (~3 GB) vào volume ai_models.
-  # Backend .env cần: AI_SERVICE_URL=http://localhost:8002, AI_MEDIA_BASE_URL=http://minio:9000
+  # KHÔNG tự chạy cùng `docker compose up`: cần ~5 GB RAM, dễ làm WSL hết RAM và sập.
+  #   • Mặc định: chạy trực tiếp trên máy (xem ai-service/README.md):
+  #       cd ai-service && uvicorn app.main:app --port 8002
+  #     Backend .env: AI_SERVICE_URL=http://localhost:8002, AI_MEDIA_BASE_URL= (bỏ trống)
+  #   • Muốn chạy trong Docker (máy đủ RAM): docker compose --profile ai up -d
+  #     Lần đầu build lâu (~2 GB) và tải model (~3 GB) vào volume ai_models.
+  #     Backend .env: AI_SERVICE_URL=http://localhost:8002, AI_MEDIA_BASE_URL=http://minio:9000
   # ─────────────────────────────────────────
   ai-service:
+    profiles: ['ai']
     build: ./ai-service
     container_name: tiktak_ai
     restart: unless-stopped

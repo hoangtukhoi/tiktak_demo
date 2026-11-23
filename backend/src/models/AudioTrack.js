@@ -12,6 +12,11 @@ const audioTrackSchema = new mongoose.Schema(
     // Kết quả từng bước pipeline
     transcript: { type: String, default: null },       // STT output
     translatedText: { type: String, default: null },   // dịch thuật output
+    // Từng câu đã dịch kèm mốc thời gian (giây) — frontend hiện phụ đề đúng lúc người nói
+    segments: {
+      type: [{ _id: false, start: Number, end: Number, text: String }],
+      default: undefined,
+    },
     audioUrl: { type: String, default: null },          // TTS audio S3 URL
     lipSyncedVideoUrl: { type: String, default: null }, // Wav2Lip output (optional)
     // Subtitle file URL (SRT/VTT)

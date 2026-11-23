@@ -42,6 +42,10 @@ async function main() {
   const { publishDueVideos } = require('./services/video.service');
   setInterval(() => publishDueVideos().catch((err) => console.error('[scheduler]', err.message)), 60 * 1000).unref();
 
+  // Feed "Dành cho bạn": xét nhóm lượt xem cho video mới (lên nhóm / dừng đẩy) mỗi 10 phút.
+  // Cập nhật theo ngưỡng nên chạy ở nhiều tiến trình cùng lúc cũng không sai.
+  require('./jobs/videoPool.job').startVideoPoolScheduler();
+
   server.listen(PORT, () => {
     console.log(` Server running on http://localhost:${PORT}`);
   });

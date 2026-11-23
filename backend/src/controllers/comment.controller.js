@@ -12,6 +12,7 @@ const commentService = require('../services/comment.service');
 const moderationService = require('../services/commentModeration.service');
 const { resolveMentions } = require('../utils/mentions');
 const privacyService = require('../services/privacy.service');
+const interest = require('../services/interest.service');
 const { success, error, paginated } = require('../utils/apiResponse');
 
 const MAX_COMMENT_LENGTH = 500;
@@ -235,6 +236,8 @@ exports.createComment = async (req, res) => {
       moderationStatus: verdict.status,
       moderation: { score: verdict.score, label: verdict.label, source: verdict.source },
     });
+    // Bình luận bị ẩn ngay (độc hại) thì không tính là quan tâm tới chủ đề
+    if (verdict.status !== 'rejected') await interest.recordSignal(req.user._id, video, 'comment');
 
     // Chỉ bình luận được hiện công khai mới tăng bộ đếm và gửi thông báo.
     // Bình luận chờ duyệt sẽ làm việc này khi admin duyệt (admin.controller.approveComment).

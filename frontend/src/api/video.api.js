@@ -1,4 +1,5 @@
-import api, { API_URL, USE_MOCK } from './axiosClient';
+import api, { API_URL, USE_MOCK, getFreshAccessToken } from './axiosClient';
+import { guestHeaders } from '../utils/guest';
 
 const d = (r) => r.data.data;
 
@@ -58,7 +59,16 @@ export const toggleRepost = (id) => api.post(`/videos/${id}/repost`).then(d);
 export const shareVideo = (id, method = 'other') => api.post(`/videos/${id}/share`, { method }).then(d);
 /** Báo cáo video. reason: một trong REPORT_REASONS (utils/constants.js) */
 export const reportVideo = (id, reason, note) => api.post(`/videos/${id}/report`, { reason, note }).then(d);
+/** q giữ nguyên dấu "#" (vd "#meo") → backend ưu tiên video có đúng hashtag đó */
 export const searchVideos = (q, cursor) => api.get('/videos/search', { params: { q, cursor } }).then(list);
+
+// Lịch sử / gợi ý tìm kiếm (tài khoản hoặc khách có mã)
+/** -> { history: string[], queries: string[], hashtags: [{ tag, count }] } */
+export const getSearchSuggest = (q) => api.get('/search/suggest', { params: { q } }).then(d);
+/** -> { history: string[], forYouTags: string[], trendingTags: string[] } */
+export const getSearchDiscover = () => api.get('/search/discover').then(d);
+/** q: xoá 1 từ khoá; bỏ trống: xoá toàn bộ lịch sử */
+export const clearSearchHistory = (q) => api.delete('/search/history', { params: q ? { q } : {} }).then(d);
 /** Gợi ý người để tag khi gõ "@" */
 export const mentionSuggest = (q) => api.get('/users/mention-suggest', { params: { q } }).then((r) => d(r) || []);
 
@@ -73,10 +83,21 @@ export const recordView = (id, data = {}) => {
   return fetch(`${API_URL}/videos/${id}/view`, {
     method: 'POST',
     keepalive: true,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...guestHeaders(token) },
     body: JSON.stringify(data),
   });
 };
+
+/** "Không quan tâm" — không gợi ý lại video này, ít gợi ý chủ đề / tác giả này hơn (tài khoản hoặc khách) */
+export const notInterested = (id) => api.post(`/videos/${id}/not-interested`).then(d);
+
+// Màn hình "Chọn sở thích"
+/** -> [{ key, name, emoji }] */
+export const getTopics = () => api.get('/feed/topics').then(d);
+/** -> { shouldAsk } */
+export const getInterestStatus = () => api.get('/feed/interests').then(d);
+/** topics: mảng key; [] = bỏ qua */
+export const saveInterests = (topics) => api.post('/feed/interests', { topics }).then(d);
 
 // Theo người dùng (userId hoặc username đều được)
 /** sort: latest | popular. Video ghim luôn đứng đầu khi sort = latest */
@@ -105,15 +126,21 @@ export const uploadVideoFile = (formData, onProgress) =>
 
 /** SSE: { status, progress, step } ; EventSource không gửi header nên kèm token qua query */
 export const getProgressSSE = (jobId, onProgress, onDone, onError) => {
-  const token = localStorage.getItem('accessToken') || '';
-  const es = new EventSource(`${API_URL}/upload/${jobId}/progress?token=${encodeURIComponent(token)}`);
-  es.onmessage = (e) => {
-    const data = JSON.parse(e.data);
-    onProgress?.(data);
-    if (data.status === 'completed' || data.status === 'failed') { es.close(); onDone?.(data); }
-  };
-  es.onerror = () => { es.close(); onError?.(); };
-  return es;
+  let es = null;
+  let closed = false;
+  // Tải file lớn có thể lâu hơn hạn của access token (15 phút) → lấy token còn hạn trước khi mở SSE,
+  // nếu không request này bị 401.
+  getFreshAccessToken().then((token) => {
+    if (closed) return;
+    es = new EventSource(`${API_URL}/upload/${jobId}/progress?token=${encodeURIComponent(token)}`);
+    es.onmessage = (e) => {
+      const data = JSON.parse(e.data);
+      onProgress?.(data);
+      if (data.status === 'completed' || data.status === 'failed') { es.close(); onDone?.(data); }
+    };
+    es.onerror = () => { es.close(); onError?.(); };
+  });
+  return { close: () => { closed = true; es?.close(); } };
 };
 
 // Comments — model Comment dùng `content`

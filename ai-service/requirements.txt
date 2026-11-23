@@ -14,7 +14,7 @@ sentencepiece==0.2.0
 torch==2.4.1
 
 # Text-to-Speech (nhẹ, không cần GPU)
-edge-tts==6.1.12
+edge-tts>=7.0.2  # bản 6.x bị Microsoft từ chối (403) nên không ra tiếng
 
 # Xử lý audio
 pydub==0.25.1

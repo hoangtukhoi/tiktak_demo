@@ -30,6 +30,8 @@ router.delete('/:id', authenticate, videoController.deleteVideo);
 router.post('/:id/like', authenticate, reactionLimiter, videoController.likeVideo);
 router.post('/:id/view', viewLimiter, optionalAuth, videoController.recordView);
 router.post('/:id/share', viewLimiter, optionalAuth, videoController.shareVideo);
+// "Không quan tâm" — tài khoản hoặc khách có X-Guest-Id
+router.post('/:id/not-interested', optionalAuth, reactionLimiter, videoController.notInterested);
 
 // Ghim / bỏ ghim video lên đầu hồ sơ
 router.post('/:id/pin', authenticate, reactionLimiter, videoController.togglePin);

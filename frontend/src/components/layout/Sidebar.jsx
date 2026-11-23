@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Link, NavLink, useNavigate, useSearchParams } from 'react-router-dom';
-import { BarChart3, Bell, Compass, Home, Lock, LogOut, Moon, MoreHorizontal, Plus, Search, Shield, Sun, User, Users } from 'lucide-react';
+import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { BarChart3, Bell, Compass, Home, Lock, LogOut, Moon, MoreHorizontal, Plus, Shield, Sun, User, Users } from 'lucide-react';
 import Logo from '../common/Logo';
+import SearchField from '../search/SearchField';
 import Avatar from '../common/Avatar';
 import Menu from '../common/Menu';
 import useAuth from '../../hooks/useAuth';
@@ -9,20 +10,7 @@ import { useTheme } from '../../hooks/useMedia';
 import useNotificationStore from '../../store/slices/notificationSlice';
 import { getFollowing } from '../../api/auth.api';
 
-function SearchBox() {
-  const navigate = useNavigate();
-  const [params] = useSearchParams();
-  const [q, setQ] = useState(params.get('q') || '');
-  return (
-    <form role="search" onSubmit={(e) => { e.preventDefault(); q.trim() && navigate(`/search?q=${encodeURIComponent(q.trim())}`); }}>
-      <label className="flex h-10 items-center gap-2 rounded bg-surface-2 px-3 text-fg-muted focus-within:ring-2 focus-within:ring-brand/30">
-        <Search size={17} strokeWidth={1.75} />
-        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Tìm kiếm" aria-label="Tìm kiếm"
-          className="w-full bg-transparent text-sm text-fg outline-none placeholder:text-fg-subtle" />
-      </label>
-    </form>
-  );
-}
+const SearchBox = () => <SearchField size="sm" />;
 
 function Item({ to, icon: Icon, label, badge, end }) {
   return (
