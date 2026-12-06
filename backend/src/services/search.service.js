@@ -1,11 +1,15 @@
 /**
- * Tìm kiếm video cá nhân hoá + lịch sử / gợi ý từ khoá (giai đoạn 3).
+ * Tìm kiếm video cá nhân hoá + lịch sử / gợi ý từ khoá.
  *
- * Xếp hạng kết quả:
- *   điểm = độ liên quan × (1 + 0.3·hợp sở thích + 0.3·chất lượng) + 0.1·độ mới
- *   - độ liên quan (0..1): điểm $text của MongoDB chia cho điểm cao nhất; video có đúng hashtag đang tìm
- *     được 1 (khi gõ "#tag") hoặc 0.9 (khi gõ "tag").
- *   - hợp sở thích, chất lượng, độ mới: dùng chung công thức với feed (recommendation.service).
+ * Ứng viên (searchEngine.service):
+ *   - khớp chữ: không dấu, gõ dở, từ đồng nghĩa; Atlas Search thêm chịu lỗi gõ (SEARCH_ENGINE=atlas)
+ *   - theo ý nghĩa: vector nội dung (ai-service /embed), chỉ lấy video đủ gần
+ *   - đúng hashtag (gõ "bún bò" → #búnbò) và chỉ mục $text cũ (video chưa kịp lập chỉ mục)
+ * Độ liên quan (0..1) = điểm khớp chữ; khớp cả chữ lẫn ý nghĩa được cộng thêm; chỉ khớp ý nghĩa tối đa 0.7;
+ *   đúng hashtag = 1 (gõ "#tag") / 0.9 (gõ "tag"); video hay được bấm với từ khoá này được cộng tới 25%.
+ * Xếp hạng: điểm = độ liên quan × (1 + 0.3·hợp sở thích + 0.3·chất lượng) + 0.1·độ mới
+ *   (hợp sở thích, chất lượng, độ mới dùng chung công thức với feed — recommendation.service).
+ * Ít hơn 3 kết quả → thử sửa lỗi gõ: 0 kết quả thì tự tìm theo từ đã sửa, có ít thì gợi ý "Có phải bạn muốn tìm".
  * Danh sách id đã xếp hạng lưu Redis 60 giây theo (người tìm, từ khoá) → các trang sau không lặp / sót.
  *
  * Học sở thích:
@@ -19,12 +23,16 @@ const access = require('../utils/videoAccess');
 const escapeRegex = require('../utils/escapeRegex');
 const interest = require('./interest.service');
 const reco = require('./recommendation.service');
+const engine = require('./searchEngine.service');
 
 const CANDIDATES = 300;
 const LIST_TTL = 60; // giây
 const DEDUPE_MS = 10 * 60 * 1000; // cùng người tìm lại cùng từ khoá trong 10 phút → không ghi thêm
 const CLICK_WINDOW_MS = 30 * 60 * 1000;
 const SIGNAL_TOP = 20;
+const LOG_RESULTS = 20; // lưu id các kết quả đầu vào SearchLog → tính vị trí video được bấm
+const CLICK_DAYS = 30;
+const STRONG_REL = 0.5;
 const PROJECTION = { userId: 1, hashtags: 1, likeCount: 1, viewCount: 1, commentCount: 1, shareCount: 1, saveCount: 1, watchStats: 1, createdAt: 1 };
 
 const httpError = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
@@ -41,24 +49,66 @@ const asTag = (q) => normalize(q).replace(/^[#@]+/, '').replace(/\s+/g, '');
 
 // ─── Tìm video ──────────────────────────────────────────────────────────────
 
+const matchOf = () => ({ ...access.publicMatch(), moderationStatus: { $in: ['approved', 'pending'] } });
+
+/** Từ khoá này trong 30 ngày: số lượt tìm + số lượt bấm từng video */
+async function clickStats(norm) {
+  const rows = await SearchLog.aggregate([
+    { $match: { norm, createdAt: { $gte: new Date(Date.now() - CLICK_DAYS * 864e5) } } },
+    { $facet: { searches: [{ $count: 'n' }], clicks: [{ $unwind: '$clicks' }, { $group: { _id: '$clicks', n: { $sum: 1 } } }] } },
+  ]);
+  const r = rows[0] || {};
+  return { searches: r.searches?.[0]?.n || 0, clicks: new Map((r.clicks || []).map((c) => [String(c._id), c.n])) };
+}
+
+/** Độ liên quan của kết quả theo ý nghĩa: 0.35..0.7 theo mức nổi trội (z) */
+const semanticRel = ({ z }) => 0.35 + 0.35 * (z == null ? 0.5 : Math.min(1, Math.max(0, (z - 1.5) / 2)));
+const SEMANTIC_ONLY_MAX = 8; // kết quả chỉ khớp ý nghĩa: tối đa 8, và chỉ khi khớp chữ có ít hơn 5 video
+
 async function rankVideos(viewer, q) {
   const term = q.replace(/^[#@]+/, '').trim();
   const typedTag = q.startsWith('#');
   const tag = asTag(q);
-  const match = { ...access.publicMatch(), moderationStatus: { $in: ['approved', 'pending'] } };
+  const match = matchOf();
 
-  const [textDocs, tagDocs, profile] = await Promise.all([
-    Video.find({ ...match, $text: { $search: term } }, { ...PROJECTION, score: { $meta: 'textScore' } })
+  const [lex, textDocs, tagDocs, sem, profile, clicks] = await Promise.all([
+    engine.lexical(match, term),
+    // Chỉ mục $text cũ: chỉ cho video vừa sửa mà vòng quét chưa kịp lập lại chỉ mục
+    Video.find({ ...match, searchIndexedAt: null, $text: { $search: term } }, { ...PROJECTION, score: { $meta: 'textScore' } })
       .sort({ score: { $meta: 'textScore' } })
-      .limit(CANDIDATES)
+      .limit(100)
       .lean(),
     /^[\p{L}\p{N}_]{1,50}$/u.test(tag) ? Video.find({ ...match, hashtags: tag }, PROJECTION).sort({ createdAt: -1 }).limit(CANDIDATES).lean() : [],
+    typedTag ? [] : engine.semantic(match, term).catch((err) => {
+      console.warn('[search] Tìm theo ý nghĩa lỗi:', err.message);
+      return [];
+    }),
     viewer ? interest.getProfile(viewer) : null,
+    clickStats(normalize(q)).catch(() => ({ searches: 0, clicks: new Map() })),
   ]);
 
-  const maxText = Math.max(0, ...textDocs.map((d) => d.score || 0)) || 1;
   const byId = new Map();
-  for (const d of textDocs) byId.set(String(d._id), { v: d, rel: (d.score || 0) / maxText });
+  const put = (v, rel) => {
+    const id = String(v._id);
+    const cur = byId.get(id);
+    if (!cur) byId.set(id, { v, rel });
+    else cur.rel = Math.max(cur.rel, rel);
+  };
+  for (const x of lex.items) put(x.v, x.rel);
+  const maxText = Math.max(0, ...textDocs.map((d) => d.score || 0)) || 1;
+  for (const d of textDocs) put(d, 0.8 * ((d.score || 0) / maxText));
+  // Theo ý nghĩa: khớp cả chữ → cộng thêm; chỉ khớp ý nghĩa → tối đa 0.7, chỉ khi khớp chữ ra ít
+  const lexicalCount = byId.size;
+  let semanticOnly = 0;
+  for (const x of sem) {
+    const s = semanticRel(x);
+    const cur = byId.get(String(x.v._id));
+    if (cur) cur.rel = Math.min(1, cur.rel + 0.2 * s);
+    else if (lexicalCount < 5 && semanticOnly < SEMANTIC_ONLY_MAX) {
+      byId.set(String(x.v._id), { v: x.v, rel: s });
+      semanticOnly += 1;
+    }
+  }
   const tagIds = new Set();
   for (const d of tagDocs) {
     const id = String(d._id);
@@ -74,6 +124,14 @@ async function rankVideos(viewer, q) {
     for (const [id, x] of byId) if (!tagIds.has(id)) x.rel *= 0.5;
   }
 
+  // Video hay được bấm khi tìm từ khoá này (cần ≥ 5 lượt tìm để tránh nhiễu)
+  if (clicks.searches >= 5) {
+    for (const [id, x] of byId) {
+      const n = clicks.clicks.get(id);
+      if (n) x.rel *= 1 + 0.25 * Math.min(1, n / clicks.searches);
+    }
+  }
+
   const hidden = new Set(profile?.hidden || []);
   const norm = reco.profileNorm(profile);
   const now = new Date();
@@ -82,10 +140,10 @@ async function rankVideos(viewer, q) {
     if (hidden.has(id)) continue;
     const fit = Math.max(-0.5, reco.interestScore(v, profile, norm));
     const score = rel * (1 + 0.3 * fit + 0.3 * reco.qualityScore(v)) + 0.1 * reco.freshScore(v, now);
-    ranked.push({ id, v, score });
+    ranked.push({ id, v, score, rel });
   }
   ranked.sort((a, b) => b.score - a.score || b.id.localeCompare(a.id));
-  return ranked;
+  return { ranked, engine: lex.engine, semantic: sem.length };
 }
 
 /** Từ khoá trùng hashtag của các kết quả đầu → cộng điểm sở thích cho các hashtag đó */
@@ -97,7 +155,7 @@ async function learnFromQuery(viewer, q, ranked) {
   if (matched.length) await interest.recordSignal(viewer, { hashtags: matched }, 'search');
 }
 
-async function logSearch(viewer, q, resultCount) {
+async function logSearch(viewer, q, resultCount, extra = {}) {
   const norm = normalize(q);
   if (!norm) return;
   if (viewer) {
@@ -110,6 +168,7 @@ async function logSearch(viewer, q, resultCount) {
     query: clean(q),
     norm,
     resultCount,
+    ...extra,
   });
 }
 
@@ -123,29 +182,55 @@ async function searchVideos(viewer, rawQ, page, limit) {
   const q = clean(rawQ);
   if (!q.replace(/^[#@]+/, '').trim()) throw httpError('Search query is required', 400);
 
-  const key = `search:${viewerKey(viewer)}:${normalize(q)}`;
-  let ids = null;
+  const key = `search:v2:${viewerKey(viewer)}:${normalize(q)}`;
+  let list = null;
   if (page > 0) {
     try {
-      ids = JSON.parse((await redis.get(key)) || 'null');
+      list = JSON.parse((await redis.get(key)) || 'null');
     } catch {
-      ids = null;
+      list = null;
     }
   }
-  if (!ids) {
-    const ranked = await rankVideos(viewer, q);
-    ids = ranked.map((x) => x.id);
-    redis.set(key, JSON.stringify(ids), 'EX', LIST_TTL).catch(() => {});
+  if (!list) {
+    let r = await rankVideos(viewer, q);
+    let correctedTo = null;
+    let suggestion = null;
+    // Ít kết quả khớp chắc chắn → thử sửa lỗi gõ ("bonh da" → "bóng đá").
+    // Kết quả chỉ khớp nhờ chịu lỗi gõ của Atlas (độ liên quan ≤ 0.5, VD "bonh" ~ "bình") không tính là chắc chắn.
+    const strong = (x) => x.ranked.filter((y) => y.rel > STRONG_REL).length;
+    if (strong(r) < 3 && !q.startsWith('#')) {
+      const term = q.replace(/^[#@]+/, '').trim();
+      const fix = await engine.correct(matchOf(), term).catch(() => null);
+      if (fix && normalize(fix) !== normalize(term)) {
+        if (!strong(r)) {
+          const r2 = await rankVideos(viewer, fix);
+          if (strong(r2)) {
+            r = r2;
+            correctedTo = fix;
+          }
+        } else suggestion = fix;
+      }
+    }
+    const { ranked } = r;
+    list = { ids: ranked.map((x) => x.id), correctedTo, suggestion };
+    redis.set(key, JSON.stringify(list), 'EX', LIST_TTL).catch(() => {});
     // Lượt tìm mới (trang đầu) → ghi lịch sử + học sở thích. Lỗi không làm hỏng kết quả tìm kiếm.
     if (page === 0) {
-      await Promise.all([logSearch(viewer, q, ids.length), learnFromQuery(viewer, q, ranked)]).catch((err) =>
+      const extra = { results: list.ids.slice(0, LOG_RESULTS), engine: r.engine, semanticHits: r.semantic, correctedTo };
+      await Promise.all([logSearch(viewer, q, list.ids.length, extra), learnFromQuery(viewer, correctedTo || q, ranked)]).catch((err) =>
         console.warn('[search] Ghi lịch sử / sở thích lỗi:', err.message)
       );
     }
   }
+  const { ids } = list;
   const start = page * limit;
   const videos = await reco.hydrate(ids.slice(start, start + limit));
-  return { videos, nextCursor: ids.length > start + limit ? String(page + 1) : null };
+  return {
+    videos,
+    nextCursor: ids.length > start + limit ? String(page + 1) : null,
+    correctedTo: list.correctedTo || null,
+    suggestion: list.suggestion || null,
+  };
 }
 
 /** Lượt xem đến từ trang kết quả tìm kiếm → ghi video được bấm vào lần tìm gần nhất (trong 30 phút) */

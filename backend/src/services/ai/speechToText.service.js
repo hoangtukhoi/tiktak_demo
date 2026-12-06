@@ -3,7 +3,8 @@ const { post } = require('./aiClient');
 /**
  * Nhận dạng lời thoại kèm mốc thời gian (Whisper).
  * AI service tự tách audio từ file video/audio ở `mediaUrl`.
- * @returns {Promise<{language, duration, text, segments: {start,end,text}[], model}>}
+ * language=null → AI tự nhận diện ngôn ngữ người nói.
+ * @returns {Promise<{language, languageProbability, duration, text, segments: {start,end,text}[], model}>}
  */
 exports.transcribe = async (mediaUrl, language = null) => {
   const data = await post(
@@ -28,6 +29,8 @@ exports.transcribe = async (mediaUrl, language = null) => {
 
   return {
     language: data.language || language || null,
+    // Độ tin cậy khi AI tự nhận diện ngôn ngữ (1 = đã chỉ định sẵn)
+    languageProbability: data.language_probability ?? (language ? 1 : null),
     duration: Number(data.duration) || 0,
     text: data.text || segments.map((s) => s.text).join(' '),
     segments,

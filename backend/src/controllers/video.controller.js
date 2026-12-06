@@ -41,10 +41,10 @@ exports.updateVideo = async (req, res) => {
 
 /**
  * DELETE /api/videos/:id
- * Soft-delete (owner) or hard-delete (admin/moderator).
+ * Chỉ chủ video xoá được (xoá mềm). Staff gỡ video của người khác qua DELETE /admin/videos/:id.
  */
 exports.deleteVideo = async (req, res) => {
-  await videoService.deleteVideo(req.params.id, req.user._id, req.user.role);
+  await videoService.deleteVideo(req.params.id, req.user._id);
   success(res, null, 200, 'Video deleted successfully');
 };
 
@@ -118,12 +118,15 @@ exports.likeVideo = async (req, res) => {
  */
 exports.recordView = async (req, res) => {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) return error(res, 'Invalid video id', 400);
-  const { watchTimeMs, durationMs, completed, source } = req.body || {};
+  const { watchTimeMs, durationMs, completed, source, audioLang, captionsOn } = req.body || {};
   await videoService.recordView(req.params.id, {
     watchTimeMs,
     durationMs,
     completed,
     source,
+    // Bản âm thanh đang nghe (null = gốc) và có bật phụ đề không — validate trong service
+    audioLang,
+    captionsOn,
     viewerId: req.user?._id,
     guestId: guestIdOf(req),
     role: req.user?.role,
@@ -170,7 +173,8 @@ exports.searchVideos = async (req, res) => {
   const result = await videoService.searchVideos(q, cursor, Math.min(Number(limit) || 12, 50), viewerOf(req));
   result.videos = await videoService.removeBlocked(result.videos, req.user?._id);
   await videoService.attachViewerFlags(result.videos, req.user?._id);
-  paginated(res, result.videos, { nextCursor: result.nextCursor });
+  // correctedTo: đã tự tìm theo từ sửa lỗi gõ · suggestion: "Có phải bạn muốn tìm …"
+  paginated(res, result.videos, { nextCursor: result.nextCursor, correctedTo: result.correctedTo || null, suggestion: result.suggestion || null });
 };
 
 /**

@@ -23,6 +23,8 @@ const MENTION_VERB = {
 const MODERATION_TEXT = {
   video_removed: 'Video của bạn đã bị gỡ vì vi phạm tiêu chuẩn cộng đồng',
   video_restored: 'Video của bạn đã được khôi phục',
+  video_pending: 'Video của bạn đang chờ kiểm duyệt trước khi hiển thị',
+  video_approved: 'Video của bạn đã được duyệt',
   comment_hidden: 'Bình luận của bạn đã bị ẩn vì vi phạm tiêu chuẩn cộng đồng',
   comment_restored: 'Bình luận của bạn đã được duyệt và hiện công khai',
 };

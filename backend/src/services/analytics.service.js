@@ -23,7 +23,10 @@ const FollowEvent = require('../models/FollowEvent');
 const Follow = require('../models/Follow');
 const ProfileViewEvent = require('../models/ProfileViewEvent');
 const ShareEvent = require('../models/ShareEvent');
-const { transcodeQueue } = require('../jobs/queue');
+const AudioTrack = require('../models/AudioTrack');
+const ContentReport = require('../models/ContentReport');
+const SavedVideo = require('../models/SavedVideo');
+const Repost = require('../models/Repost');
 
 const TZ = process.env.ANALYTICS_TZ || 'Asia/Ho_Chi_Minh';
 const DAY = 86400000;
@@ -50,19 +53,63 @@ function startOfLocalDay(d) {
   return new Date(Date.UTC(y, m - 1, day) - tzOffsetMs(d));
 }
 
-/** Cửa sổ thời gian: `days` ngày gần nhất (tính cả hôm nay) và kỳ liền trước cùng độ dài. */
-function windowOf(days) {
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_CUSTOM_DAYS = 366;
+/** "2026-11-01" → 12:00 UTC của ngày đó (luôn nằm trong đúng ngày đó theo giờ VN) */
+const noonOf = (key) => {
+  const [y, m, d] = key.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d, 12));
+};
+
+/**
+ * Cửa sổ thời gian và kỳ liền trước cùng độ dài.
+ *  - spec là số: `spec` ngày gần nhất (tính cả hôm nay), kết thúc lúc này
+ *  - spec là { from, to } (YYYY-MM-DD theo giờ VN): từ 00:00 ngày from tới hết ngày to (không quá lúc này)
+ */
+function windowOf(spec) {
   const now = new Date();
-  const start = new Date(startOfLocalDay(now).getTime() - (days - 1) * DAY);
+  let start;
+  let days;
+  let end = now;
+  if (spec && typeof spec === 'object') {
+    start = startOfLocalDay(noonOf(spec.from));
+    const lastDay = startOfLocalDay(noonOf(spec.to));
+    days = Math.round((lastDay - start) / DAY) + 1;
+    end = new Date(Math.min(lastDay.getTime() + DAY, now.getTime()));
+  } else {
+    days = spec;
+    start = new Date(startOfLocalDay(now).getTime() - (days - 1) * DAY);
+  }
   const prevStart = new Date(start.getTime() - days * DAY);
-  const keys = Array.from({ length: days }, (_, i) => dayKey(new Date(start.getTime() + i * DAY + 12 * 3600000)));
-  return { now, start, prevStart, days, keys };
+  const keysFrom = (s) => Array.from({ length: days }, (_, i) => dayKey(new Date(s.getTime() + i * DAY + 12 * 3600000)));
+  return { now, start, end, prevStart, days, keys: keysFrom(start), prevKeys: keysFrom(prevStart) };
 }
 
 const ALLOWED_RANGES = [7, 28, 30, 60, 90, 365];
 exports.parseRange = (raw, fallback = 28) => {
   const n = parseInt(raw, 10);
   return ALLOWED_RANGES.includes(n) ? n : fallback;
+};
+
+const badRange = (msg) => Object.assign(new Error(msg), { statusCode: 400 });
+/**
+ * Khoảng thời gian của trang quản trị: ?from=YYYY-MM-DD&to=YYYY-MM-DD (Tùy chọn) hoặc ?range=|days=.
+ * Trả về số ngày hoặc { from, to }. Ngày không hợp lệ → lỗi 400.
+ */
+exports.parseWindow = (q = {}, fallback = 30) => {
+  const { from, to } = q;
+  if (from !== undefined || to !== undefined) {
+    if (!DATE_RE.test(String(from)) || !DATE_RE.test(String(to))) throw badRange('from / to phải có dạng YYYY-MM-DD');
+    if (dayKey(noonOf(from)) !== from || dayKey(noonOf(to)) !== to) throw badRange('Ngày không hợp lệ');
+    const today = dayKey(new Date());
+    if (from > to) throw badRange('Ngày bắt đầu phải trước ngày kết thúc');
+    if (from > today) throw badRange('Ngày bắt đầu ở tương lai');
+    const end = to > today ? today : to;
+    const days = Math.round((noonOf(end) - noonOf(from)) / DAY) + 1;
+    if (days > MAX_CUSTOM_DAYS) throw badRange(`Tối đa ${MAX_CUSTOM_DAYS} ngày`);
+    return { from, to: end };
+  }
+  return exports.parseRange(q.range ?? q.days, fallback);
 };
 
 const pctChange = (cur, prev) => (prev > 0 ? Math.round(((cur - prev) / prev) * 1000) / 10 : cur > 0 ? null : 0);
@@ -190,11 +237,68 @@ async function activityHeatmap(match) {
 // ADMIN
 // ═════════════════════════════════════════════════════════════════════════════
 
-exports.getAdminAnalytics = (days) => cached(`analytics:v3:admin:${days}`, 300, () => buildAdmin(days));
+/** Khoá cache theo khoảng thời gian: 30 | "2026-11-01_2026-11-15" */
+const specKey = (spec) => (typeof spec === 'object' && spec ? `${spec.from}_${spec.to}` : String(spec));
 
-async function buildAdmin(days) {
-  const w = windowOf(days);
-  const cur = range(w.start);
+exports.getAdminAnalytics = (spec) => cached(`analytics:v4:admin:${specKey(spec)}`, 300, () => buildAdmin(spec));
+
+/**
+ * Video được tính vào bảng xếp hạng / hashtag: đang hiển thị công khai.
+ * Video chủ đã xoá, bị gỡ, AI đang giữ, chủ bị khoá thì không lên bảng xếp hạng.
+ */
+const rankableVideo = () => ({ ...publicMatch(), moderationStatus: { $ne: 'removed' } });
+
+const MIN_COHORT = 5; // cần ít nhất 5 người đăng ký mới tính "giữ chân sau 7 ngày"
+
+/** Trong số người đăng ký từ 14 tới 7 ngày trước `endAt`, bao nhiêu % còn quay lại sau ≥ 7 ngày */
+async function retention7(endAt) {
+  const from = new Date(endAt.getTime() - 14 * DAY);
+  const to = new Date(endAt.getTime() - 7 * DAY);
+  const users = await User.find({ createdAt: range(from, to) }).select('_id createdAt lastActiveAt').lean();
+  if (users.length < MIN_COHORT) return { value: null, cohort: users.length };
+  const rows = await ViewEvent.aggregate([
+    { $match: { viewerId: { $in: users.map((u) => u._id) }, createdAt: { $gte: new Date(from.getTime() + 7 * DAY) } } },
+    { $group: { _id: '$viewerId', last: { $max: '$createdAt' } } },
+  ]);
+  const lastView = new Map(rows.map((r) => [String(r._id), r.last]));
+  const kept = users.filter((u) => {
+    const t = u.createdAt.getTime() + 7 * DAY;
+    return (u.lastActiveAt && u.lastActiveAt.getTime() >= t) || (lastView.get(String(u._id))?.getTime() || 0) >= t;
+  }).length;
+  return { value: Math.round((kept / users.length) * 1000) / 10, cohort: users.length };
+}
+
+/** Người xem nghe bản nào: âm thanh gốc / lồng tiếng theo ngôn ngữ, % bật phụ đề */
+async function audioBreakdown(cur) {
+  const [rows, first] = await Promise.all([
+    ViewEvent.aggregate([
+      { $match: { createdAt: cur } },
+      {
+        $group: {
+          _id: { $ifNull: ['$audioLang', null] },
+          n: { $sum: 1 },
+          captions: { $sum: { $cond: [{ $eq: ['$captionsOn', true] }, 1, 0] } },
+        },
+      },
+    ]),
+    // Từ ngày nào lượt xem bắt đầu ghi bản âm thanh đang nghe
+    ViewEvent.findOne({ audioLang: { $exists: true } }).sort({ createdAt: 1 }).select('createdAt').lean(),
+  ]);
+  const total = rows.reduce((a, r) => a + r.n, 0);
+  const pct = (n) => (total ? Math.round((n / total) * 1000) / 10 : 0);
+  return {
+    since: first ? dayKey(first.createdAt) : null,
+    views: total,
+    captionsOnPct: pct(rows.reduce((a, r) => a + r.captions, 0)),
+    items: rows
+      .map((r) => ({ lang: r._id, views: r.n, pct: pct(r.n) }))
+      .sort((a, b) => (a.lang === null ? -1 : b.lang === null ? 1 : b.views - a.views)),
+  };
+}
+
+async function buildAdmin(spec) {
+  const w = windowOf(spec);
+  const cur = range(w.start, w.end);
   const prev = range(w.prevStart, w.start);
   const videoMatch = { status: { $ne: 'deleted' } };
 
@@ -204,40 +308,52 @@ async function buildAdmin(days) {
     views, viewsPrev,
     likes, likesPrev,
     comments, commentsPrev,
+    dubs, dubsPrev,
     activeViewerIds, activeViewerIdsPrev, loggedIn, loggedInPrev,
     totalUsers, totalVideos, totalViewsAgg,
+    saves, shares, reposts,
   ] = await Promise.all([
     User.countDocuments({ createdAt: cur }), User.countDocuments({ createdAt: prev }),
     Video.countDocuments({ ...videoMatch, createdAt: cur }), Video.countDocuments({ ...videoMatch, createdAt: prev }),
     ViewEvent.countDocuments({ createdAt: cur }), ViewEvent.countDocuments({ createdAt: prev }),
     Like.countDocuments({ targetType: 'video', createdAt: cur }), Like.countDocuments({ targetType: 'video', createdAt: prev }),
     Comment.countDocuments({ isDeleted: false, createdAt: cur }), Comment.countDocuments({ isDeleted: false, createdAt: prev }),
+    AudioTrack.countDocuments({ status: 'done', createdAt: cur }), AudioTrack.countDocuments({ status: 'done', createdAt: prev }),
     ViewEvent.distinct('viewerId', { createdAt: cur, viewerId: { $ne: null } }),
     ViewEvent.distinct('viewerId', { createdAt: prev, viewerId: { $ne: null } }),
     User.distinct('_id', { lastLoginAt: cur }),
     User.distinct('_id', { lastLoginAt: prev }),
     User.countDocuments(), Video.countDocuments(videoMatch),
     Video.aggregate([{ $match: videoMatch }, { $group: { _id: null, n: { $sum: '$viewCount' } } }]),
+    SavedVideo.countDocuments({ createdAt: cur }),
+    ShareEvent.countDocuments({ createdAt: cur }),
+    Repost.countDocuments({ createdAt: cur }),
   ]);
 
   const union = (a, b) => new Set([...a, ...b].map(String)).size;
   const activeUsers = union(activeViewerIds, loggedIn);
   const activeUsersPrev = union(activeViewerIdsPrev, loggedInPrev);
 
-  // ── Chuỗi theo ngày ──
-  const [sUsers, sVideos, sViews, sLikes, sComments, sDau, sReports] = await Promise.all([
-    countByDay(User, { createdAt: cur }),
-    countByDay(Video, { ...videoMatch, createdAt: cur }),
-    countByDay(ViewEvent, { createdAt: cur }),
+  // ── Chuỗi theo ngày (kỳ này) + 5 chuỗi của kỳ trước để vẽ nét đứt ──
+  const seriesQueries = (r) => [
+    countByDay(User, { createdAt: r }),
+    countByDay(Video, { ...videoMatch, createdAt: r }),
+    countByDay(ViewEvent, { createdAt: r }),
+    countByDay(ViewEvent, { createdAt: r, viewerId: { $ne: null } }, { distinctField: 'viewerId' }),
+    countByDay(AudioTrack, { status: 'done', createdAt: r }),
+  ];
+  const [[sUsers, sVideos, sViews, sDau, sDubs], [pUsers, pVideos, pViews, pDau, pDubs], sLikes, sComments, sReports] = await Promise.all([
+    Promise.all(seriesQueries(cur)),
+    Promise.all(seriesQueries(prev)),
     countByDay(Like, { targetType: 'video', createdAt: cur }),
     countByDay(Comment, { isDeleted: false, createdAt: cur }),
-    countByDay(ViewEvent, { createdAt: cur, viewerId: { $ne: null } }, { distinctField: 'viewerId' }),
     countByDay(Report, { createdAt: cur }),
   ]);
   const series = w.keys.map((date, i) => {
     const v = sViews.get(date) || 0;
     const l = sLikes.get(date) || 0;
     const c = sComments.get(date) || 0;
+    const pk = w.prevKeys[i];
     return {
       date,
       newUsers: sUsers.get(date) || 0,
@@ -246,23 +362,37 @@ async function buildAdmin(days) {
       likes: l,
       comments: c,
       activeViewers: sDau.get(date) || 0,
+      dubs: sDubs.get(date) || 0,
       reports: sReports.get(date) || 0,
       engagementRate: v >= 10 ? Math.round(((l + c) / v) * 1000) / 10 : null,
+      prevDate: pk,
+      prev_newUsers: pUsers.get(pk) || 0,
+      prev_newVideos: pVideos.get(pk) || 0,
+      prev_views: pViews.get(pk) || 0,
+      prev_activeViewers: pDau.get(pk) || 0,
+      prev_dubs: pDubs.get(pk) || 0,
     };
   });
 
-  const [topVideos, topCreators, hashtags, moderation, pipeline, watch, sources] = await Promise.all([
+  const [topVideos, topCreators, hashtags, moderation, pipeline, watch, audience, sources, retention, retentionPrev, audio] = await Promise.all([
     adminTopVideos(cur),
     adminTopCreators(cur),
-    adminHashtags(cur),
-    adminModeration(cur, w.keys),
+    adminHashtags(cur, prev),
+    adminModeration(cur),
     adminPipeline(cur),
     watchStats({ createdAt: cur }),
+    audienceStats({ createdAt: cur }),
     sourceBreakdown({ createdAt: cur }),
+    retention7(w.end),
+    retention7(new Date(w.end.getTime() - w.days * DAY)),
+    audioBreakdown(cur),
   ]);
+  const loggedViews = watch.views - audience.guestViews;
 
   return {
-    range: days,
+    range: w.days,
+    period: { from: w.keys[0], to: w.keys[w.keys.length - 1], custom: typeof spec === 'object' },
+    previousPeriod: { from: w.prevKeys[0], to: w.prevKeys[w.prevKeys.length - 1] },
     timezone: TZ,
     generatedAt: new Date().toISOString(),
     summary: {
@@ -272,12 +402,22 @@ async function buildAdmin(days) {
       views: metric(views, viewsPrev),
       likes: metric(likes, likesPrev),
       comments: metric(comments, commentsPrev),
+      interactions: metric(likes + comments, likesPrev + commentsPrev),
+      dubs: metric(dubs, dubsPrev),
       // Chỉ tính khi đủ lượt xem: lượt xem chi tiết (ViewEvent) có thể mới bắt đầu ghi,
       // trong khi like/comment đã có từ trước → chia ra số vô nghĩa (VD 900%)
       engagementRate: metric(rate(likes + comments, views), rate(likesPrev + commentsPrev, viewsPrev)),
+      // null khi chưa đủ người đăng ký trong nhóm so sánh → frontend ẩn ô
+      retention7d: { ...metric(retention.value, retentionPrev.value), cohort: retention.cohort, minCohort: MIN_COHORT },
     },
     totals: { users: totalUsers, videos: totalVideos, views: totalViewsAgg[0]?.n || 0 },
-    watch,
+    watch: {
+      ...watch,
+      earlyDropRate: watch.views ? audience.earlyDropRate : null,
+      viewsPerViewer: audience.uniqueViewers ? Math.round((loggedViews / audience.uniqueViewers) * 10) / 10 : null,
+    },
+    engagement: { likes, comments, saves, shares, reposts },
+    audio,
     sources,
     series,
     topVideos,
@@ -289,45 +429,57 @@ async function buildAdmin(days) {
 }
 
 async function adminTopVideos(cur) {
-  let rows = await ViewEvent.aggregate([
+  // Lấy dư rồi lọc: video đã xoá / bị gỡ / AI đang giữ / chủ bị khoá không lên bảng xếp hạng
+  const rows = await ViewEvent.aggregate([
     { $match: { createdAt: cur } },
     { $group: { _id: '$videoId', views: { $sum: 1 }, avgWatchMs: { $avg: '$watchTimeMs' }, completed: { $sum: { $cond: ['$completed', 1, 0] } } } },
     { $sort: { views: -1 } },
-    { $limit: 10 },
+    { $limit: 60 },
   ]);
   let basis = 'period';
-  if (!rows.length) {
-    // Chưa có ViewEvent trong kỳ → xếp theo tổng lượt xem tích luỹ
-    const vids = await Video.find({ status: 'ready' }).sort({ viewCount: -1 }).limit(10).select('_id viewCount').lean();
-    rows = vids.map((v) => ({ _id: v._id, views: v.viewCount }));
-    basis = 'all_time';
-  }
-  const videos = await Video.find({ _id: { $in: rows.map((r) => r._id) } })
+  let videos = await Video.find({ _id: { $in: rows.map((r) => r._id) }, ...rankableVideo() })
     .select('title thumbnailUrl likeCount commentCount viewCount userId createdAt moderationStatus')
     .populate('userId', 'username displayName avatarUrl isVerified')
     .lean();
+  let ranked = rows;
+  if (!videos.length) {
+    // Chưa có ViewEvent trong kỳ → xếp theo tổng lượt xem tích luỹ
+    videos = await Video.find(rankableVideo())
+      .sort({ viewCount: -1 })
+      .limit(10)
+      .select('title thumbnailUrl likeCount commentCount viewCount userId createdAt moderationStatus')
+      .populate('userId', 'username displayName avatarUrl isVerified')
+      .lean();
+    ranked = videos.map((v) => ({ _id: v._id, views: v.viewCount }));
+    basis = 'all_time';
+  }
   const byId = new Map(videos.map((v) => [String(v._id), v]));
-  return {
-    basis,
-    items: rows
-      .map((r) => {
-        const v = byId.get(String(r._id));
-        if (!v) return null;
-        return {
-          _id: v._id,
-          title: v.title,
-          thumbnailUrl: v.thumbnailUrl,
-          author: v.userId,
-          views: r.views,
-          likes: v.likeCount,
-          comments: v.commentCount,
-          avgWatchSec: r.avgWatchMs ? Math.round(r.avgWatchMs / 100) / 10 : null,
-          completionRate: r.completed !== undefined && r.views ? Math.round((r.completed / r.views) * 1000) / 10 : null,
-          moderationStatus: v.moderationStatus,
-        };
-      })
-      .filter(Boolean),
-  };
+  const items = ranked
+    .map((r) => {
+      const v = byId.get(String(r._id));
+      if (!v) return null;
+      return {
+        _id: v._id,
+        title: v.title,
+        thumbnailUrl: v.thumbnailUrl,
+        author: v.userId,
+        views: r.views,
+        likes: v.likeCount,
+        comments: v.commentCount,
+        avgWatchSec: r.avgWatchMs ? Math.round(r.avgWatchMs / 100) / 10 : null,
+        completionRate: r.completed !== undefined && r.views ? Math.round((r.completed / r.views) * 1000) / 10 : null,
+        engagementRate: r.views ? Math.round(((v.likeCount + v.commentCount) / Math.max(r.views, v.viewCount || 0)) * 1000) / 10 : null,
+        moderationStatus: v.moderationStatus,
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 10);
+  // Bản lồng tiếng đã xong của từng video
+  const tracks = await AudioTrack.find({ videoId: { $in: items.map((i) => i._id) }, status: 'done' }).select('videoId targetLang').lean();
+  const dubsOf = new Map();
+  tracks.forEach((t) => dubsOf.set(String(t.videoId), [...(dubsOf.get(String(t.videoId)) || []), t.targetLang]));
+  items.forEach((i) => { i.dubLangs = (dubsOf.get(String(i._id)) || []).sort(); });
+  return { basis, items };
 }
 
 async function adminTopCreators(cur) {
@@ -336,7 +488,7 @@ async function adminTopCreators(cur) {
       { $match: { createdAt: cur } },
       { $group: { _id: '$creatorId', views: { $sum: 1 } } },
       { $sort: { views: -1 } },
-      { $limit: 10 },
+      { $limit: 30 },
     ]),
     FollowEvent.aggregate([
       { $match: { createdAt: cur } },
@@ -345,14 +497,16 @@ async function adminTopCreators(cur) {
   ]);
   let ids = byViews.map((r) => r._id);
   let basis = 'period';
-  if (!ids.length) {
-    const users = await User.find({ bannedAt: null }).sort({ followerCount: -1 }).limit(10).select('_id').lean();
+  // Tài khoản đang bị khoá không lên bảng xếp hạng
+  let users = await User.find({ _id: { $in: ids }, bannedAt: null })
+    .select('username displayName avatarUrl isVerified followerCount videoCount')
+    .lean();
+  if (!users.length) {
+    users = await User.find({ bannedAt: null }).sort({ followerCount: -1 }).limit(10)
+      .select('username displayName avatarUrl isVerified followerCount videoCount').lean();
     ids = users.map((u) => u._id);
     basis = 'all_time';
   }
-  const users = await User.find({ _id: { $in: ids } })
-    .select('username displayName avatarUrl isVerified followerCount videoCount')
-    .lean();
   const byId = new Map(users.map((u) => [String(u._id), u]));
   const netMap = new Map(byFollows.map((r) => [String(r._id), r.net]));
   const viewsMap = new Map(byViews.map((r) => [String(r._id), r.views]));
@@ -364,91 +518,153 @@ async function adminTopCreators(cur) {
         if (!u) return null;
         return { ...u, views: viewsMap.get(String(id)) || 0, newFollowers: netMap.get(String(id)) || 0 };
       })
-      .filter(Boolean),
+      .filter(Boolean)
+      .slice(0, 10),
   };
 }
 
-async function adminHashtags(cur) {
-  const rows = await Video.aggregate([
-    { $match: { ...publicMatch(), createdAt: cur } },
+async function adminHashtags(cur, prev) {
+  const count = (r, tags) => Video.aggregate([
+    { $match: { ...rankableVideo(), createdAt: r, ...(tags ? { hashtags: { $in: tags } } : {}) } },
     { $unwind: '$hashtags' },
+    ...(tags ? [{ $match: { hashtags: { $in: tags } } }] : []),
     { $group: { _id: '$hashtags', videos: { $sum: 1 }, views: { $sum: '$viewCount' }, likes: { $sum: '$likeCount' } } },
     { $sort: { videos: -1, views: -1 } },
     { $limit: 12 },
   ]);
-  return rows.map((r) => ({ tag: r._id, videos: r.videos, views: r.views, likes: r.likes }));
+  const rows = await count(cur);
+  const prevRows = rows.length ? await count(prev, rows.map((r) => r._id)) : [];
+  const prevMap = new Map(prevRows.map((r) => [r._id, r.videos]));
+  return rows.map((r) => ({
+    tag: r._id,
+    videos: r.videos,
+    views: r.views,
+    likes: r.likes,
+    previousVideos: prevMap.get(r._id) || 0,
+    change: pctChange(r.videos, prevMap.get(r._id) || 0),
+  }));
 }
 
-async function adminModeration(cur, keys) {
-  const [byReason, pendingFlagged, bannedUsers, reportsTotal, actions, resolved] = await Promise.all([
+const median = (arr) => {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+async function adminModeration(cur) {
+  const resolvedMatch = { resolvedAt: cur, resolution: { $nin: ['deleted', null] } };
+  const [byReason, byContentReason, pendingFlagged, bannedUsers, reportsTotal, contentReportsTotal, actions, resolvedVideo, resolvedContent] = await Promise.all([
     Report.aggregate([{ $match: { createdAt: cur } }, { $group: { _id: '$reason', n: { $sum: 1 } } }]),
-    Video.countDocuments({ moderationStatus: 'flagged' }),
+    ContentReport.aggregate([{ $match: { createdAt: cur } }, { $group: { _id: '$reason', n: { $sum: 1 } } }]),
+    Video.countDocuments({ moderationStatus: 'flagged', status: { $ne: 'deleted' } }),
     User.countDocuments({ bannedAt: { $ne: null } }),
     Report.countDocuments({ createdAt: cur }),
+    ContentReport.countDocuments({ createdAt: cur }),
     AuditLog.aggregate([{ $match: { createdAt: cur } }, { $group: { _id: '$action', n: { $sum: 1 } } }]),
-    AuditLog.find({ createdAt: cur, action: { $in: ['remove_video', 'approve_video'] }, targetType: 'video' })
-      .select('targetId createdAt')
-      .lean(),
+    Report.find(resolvedMatch).select('createdAt resolvedAt').lean(),
+    ContentReport.find(resolvedMatch).select('createdAt resolvedAt').lean(),
   ]);
 
-  // Thời gian xử lý: từ báo cáo đầu tiên của video tới lúc admin gỡ/duyệt
-  let avgResolveHours = null;
-  if (resolved.length) {
-    const firstReports = await Report.aggregate([
-      { $match: { videoId: { $in: resolved.map((r) => r.targetId) } } },
-      { $group: { _id: '$videoId', first: { $min: '$createdAt' } } },
-    ]);
-    const firstMap = new Map(firstReports.map((r) => [String(r._id), r.first]));
-    const diffs = resolved
-      .map((a) => {
-        const f = firstMap.get(String(a.targetId));
-        return f && a.createdAt > f ? (a.createdAt - f) / 3600000 : null;
-      })
-      .filter((x) => x !== null);
-    if (diffs.length) avgResolveHours = Math.round((diffs.reduce((a, b) => a + b, 0) / diffs.length) * 10) / 10;
-  }
+  // Thời gian xử lý trung vị: từ lúc báo cáo tới lúc được đóng (báo cáo video + bình luận + tài khoản)
+  const mins = [...resolvedVideo, ...resolvedContent]
+    .map((r) => (r.resolvedAt - r.createdAt) / 60000)
+    .filter((m) => m >= 0);
+  const med = median(mins);
 
-  const REASONS = ['spam', 'violence', 'sexual', 'other'];
+  const reasons = new Map();
+  [...byReason, ...byContentReason].forEach((r) => reasons.set(r._id, (reasons.get(r._id) || 0) + r.n));
   return {
-    reportsTotal,
+    reportsTotal: reportsTotal + contentReportsTotal,
+    videoReports: reportsTotal,
+    contentReports: contentReportsTotal,
     pendingFlagged,
     bannedUsers,
-    avgResolveHours,
-    resolvedCount: resolved.length,
-    reportsByReason: REASONS.map((r) => ({ reason: r, count: byReason.find((x) => x._id === r)?.n || 0 })),
+    resolvedCount: mins.length,
+    medianResolveMinutes: med === null ? null : Math.round(med),
+    reportsByReason: [...reasons.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
     actions: Object.fromEntries(actions.map((a) => [a._id, a.n])),
   };
 }
 
 async function adminPipeline(cur) {
-  const [statusAll, statusPeriod, readyDocs, queue] = await Promise.all([
+  const [statusAll, statusPeriod, readyDocs, sizeAgg] = await Promise.all([
     Video.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
     Video.aggregate([{ $match: { createdAt: cur } }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-    // Thời gian xử lý ≈ updatedAt - createdAt của video đã sẵn sàng (lấy mẫu 500 video gần nhất)
-    Video.find({ createdAt: cur, status: 'ready', originalUrl: { $ne: null } })
+    // Thời gian xử lý = processedAt - createdAt (lúc xử lý xong lần đầu). Không dùng updatedAt:
+    // sửa tiêu đề / ghim video sau đó cũng đổi updatedAt làm số liệu dài ra hàng giờ.
+    Video.find({ createdAt: cur, processedAt: { $ne: null } })
       .sort({ createdAt: -1 })
       .limit(500)
-      .select('createdAt updatedAt')
+      .select('createdAt processedAt')
       .lean(),
-    transcodeQueue
-      .getJobCounts('waiting', 'active', 'delayed', 'failed', 'completed')
-      .catch(() => null),
+    // Dung lượng dùng thêm: kích thước bản đã nén của các video tải lên trong kỳ
+    Video.aggregate([{ $match: { createdAt: cur } }, { $group: { _id: null, n: { $sum: '$sizeBytes' } } }]),
   ]);
   const toObj = (rows) => Object.fromEntries(rows.map((r) => [r._id, r.n]));
   const period = toObj(statusPeriod);
-  const uploads = Object.values(period).reduce((a, b) => a + b, 0) - (period.deleted || 0);
-  const secs = readyDocs.map((d) => (d.updatedAt - d.createdAt) / 1000).filter((s) => s >= 0 && s < 6 * 3600).sort((a, b) => a - b);
-  const median = secs.length ? Math.round(secs[Math.floor(secs.length / 2)]) : null;
+  const uploads = Object.values(period).reduce((a, b) => a + b, 0);
+  const secs = readyDocs.map((d) => (d.processedAt - d.createdAt) / 1000).filter((s) => s >= 0 && s < 6 * 3600);
+  const med = median(secs);
   const finished = (period.ready || 0) + (period.failed || 0);
   return {
     statusAll: toObj(statusAll),
     statusPeriod: period,
     uploads,
     successRate: finished ? Math.round(((period.ready || 0) / finished) * 1000) / 10 : null,
-    medianProcessingSec: median,
-    queue,
+    medianProcessingSec: med === null ? null : Math.round(med),
+    storageBytes: sizeAgg[0]?.n || 0,
   };
 }
+
+/** Hôm nay (giờ VN) so với hôm qua — cho trang Tổng quan */
+exports.getTodaySummary = () => cached('analytics:v1:today', 30, async () => {
+  const today = startOfLocalDay(new Date());
+  const yesterday = new Date(today.getTime() - DAY);
+  const cur = range(today);
+  const prev = range(yesterday, today);
+  const videoMatch = { status: { $ne: 'deleted' } };
+  const both = (fn) => Promise.all([fn(cur), fn(prev)]);
+  const [users, videos, views, dubs, viewers, logins] = await Promise.all([
+    both((r) => User.countDocuments({ createdAt: r })),
+    both((r) => Video.countDocuments({ ...videoMatch, createdAt: r })),
+    both((r) => ViewEvent.countDocuments({ createdAt: r })),
+    both((r) => AudioTrack.countDocuments({ status: 'done', createdAt: r })),
+    both((r) => ViewEvent.distinct('viewerId', { createdAt: r, viewerId: { $ne: null } })),
+    both((r) => User.distinct('_id', { $or: [{ lastLoginAt: r }, { lastActiveAt: r }] })),
+  ]);
+  const union = (a, b) => new Set([...a, ...b].map(String)).size;
+  return {
+    date: dayKey(today),
+    newUsers: metric(users[0], users[1]),
+    // Người dùng hoạt động: có xem video hoặc đăng nhập / hoạt động trong ngày.
+    // Hôm qua chỉ tính được người còn lastActiveAt trong ngày hôm qua (lần hoạt động gần nhất), nên lấy thêm lượt xem.
+    activeUsers: metric(union(viewers[0], logins[0]), union(viewers[1], logins[1])),
+    newVideos: metric(videos[0], videos[1]),
+    views: metric(views[0], views[1]),
+    dubs: metric(dubs[0], dubs[1]),
+  };
+});
+
+/** CSV: chuỗi theo ngày + top video của kỳ. BOM UTF-8 để Excel đọc đúng tiếng Việt. */
+exports.buildAdminCsv = async (spec) => {
+  const data = await exports.getAdminAnalytics(spec);
+  const esc = (v) => {
+    const s = v === null || v === undefined ? '' : String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const line = (cells) => cells.map(esc).join(',');
+  const out = [
+    line([`Thống kê TikTak ${data.period.from} → ${data.period.to} (múi giờ ${data.timezone})`]),
+    '',
+    line(['Ngày', 'Người dùng mới', 'Người dùng hoạt động', 'Video mới', 'Lượt xem', 'Tương tác (thích + bình luận)', 'Bản lồng tiếng']),
+    ...data.series.map((d) => line([d.date, d.newUsers, d.activeViewers, d.newVideos, d.views, d.likes + d.comments, d.dubs])),
+    '',
+    line(['Top video', 'Tác giả', 'Lượt xem', 'Xem hết (%)', 'Thích', 'Bình luận', 'Bản lồng tiếng']),
+    ...data.topVideos.items.map((v) => line([v.title, v.author?.username, v.views, v.completionRate, v.likes, v.comments, (v.dubLangs || []).join(' ')])),
+  ];
+  return `﻿${out.join('\r\n')}\r\n`;
+};
 
 // ═════════════════════════════════════════════════════════════════════════════
 // CREATOR — trang Phân tích của người dùng, chia 4 tab như TikTok Studio:
@@ -1026,4 +1242,4 @@ exports.getCreatorCompare = async (userId, ids) => {
   });
 };
 
-exports._internals = { windowOf, dayKey, startOfLocalDay, pctChange, metric, rate, fill, buildInsights };
+exports._internals = { windowOf, dayKey, startOfLocalDay, pctChange, metric, rate, fill, buildInsights, cached, countByDay, range, median, specKey, DAY, TZ };

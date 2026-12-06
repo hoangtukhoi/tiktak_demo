@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Bookmark, Check, Heart, Languages, MessageCircle, Plus, Share2 } from 'lucide-react';
+import { Bookmark, Captions, Check, Heart, Languages, MessageCircle, Plus, Share2 } from 'lucide-react';
 import Avatar from '../common/Avatar';
 import useAuth from '../../hooks/useAuth';
 import { formatCount } from '../../utils/format';
@@ -22,7 +22,7 @@ function Action({ icon, label, count, onClick, active, activeClass, overlay }) {
   );
 }
 
-export default function ActionButtons({ video, overlay = false, onLike, onComment, onSave, onShare, onDub, onFollow, dubLang }) {
+export default function ActionButtons({ video, overlay = false, onLike, onComment, onSave, onShare, onCaptions, captionsOn, onDub, onFollow, dubLang }) {
   const { user } = useAuth();
   const fill = (on) => (on ? 'currentColor' : 'none');
   const isMe = user?._id === video.author._id;
@@ -48,6 +48,10 @@ export default function ActionButtons({ video, overlay = false, onLike, onCommen
       {onSave && <Action overlay={overlay} label="Lưu video" onClick={onSave} active={video.isSaved} activeClass="!text-[#F5B800]" count={formatCount(video.saveCount)}
         icon={<Bookmark size={24} fill={fill(video.isSaved)} strokeWidth={video.isSaved ? 0 : 1.9} />} />}
       <Action overlay={overlay} label="Chia sẻ" onClick={onShare} count={formatCount(video.shareCount)} icon={<Share2 size={23} strokeWidth={1.9} />} />
+      {onCaptions && (
+        <Action overlay={overlay} label={captionsOn ? 'Tắt phụ đề' : 'Bật phụ đề'} onClick={onCaptions} count="Phụ đề"
+          active={captionsOn} activeClass={overlay ? '!text-brand' : '!bg-brand-soft !text-brand-text'} icon={<Captions size={24} strokeWidth={1.9} />} />
+      )}
       <Action overlay={overlay} label="Dịch và lồng tiếng" onClick={onDub} count={dubLang ? LANG_FLAGS[dubLang] || dubLang.toUpperCase() : 'Dịch'}
         active={!!dubLang} activeClass={overlay ? '' : '!bg-brand-soft !text-brand-text'} icon={<Languages size={23} strokeWidth={1.9} />} />
     </div>

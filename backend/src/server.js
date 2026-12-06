@@ -46,6 +46,20 @@ async function main() {
   // Cập nhật theo ngưỡng nên chạy ở nhiều tiến trình cùng lúc cũng không sai.
   require('./jobs/videoPool.job').startVideoPoolScheduler();
 
+  // Tìm kiếm: lập chỉ mục video mới / vừa sửa / chưa có vector nội dung (mỗi phút, chạy ngay lúc khởi động)
+  const { sweep: sweepSearchIndex } = require('./services/searchIndex.service');
+  let sweeping = false;
+  const runSweep = () => {
+    if (sweeping) return;
+    sweeping = true;
+    sweepSearchIndex()
+      .then((n) => n && console.log(`[search-index] Đã lập chỉ mục ${n} video`))
+      .catch((err) => console.error('[search-index]', err.message))
+      .finally(() => { sweeping = false; });
+  };
+  setTimeout(runSweep, 5000).unref();
+  setInterval(runSweep, 60 * 1000).unref();
+
   server.listen(PORT, () => {
     console.log(` Server running on http://localhost:${PORT}`);
   });

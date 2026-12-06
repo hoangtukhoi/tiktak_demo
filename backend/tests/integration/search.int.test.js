@@ -117,8 +117,9 @@ describe('Lịch sử tìm kiếm', () => {
 describe('Gợi ý & khám phá', () => {
   test('gõ "me" → hashtag bắt đầu bằng "me" + từ khoá nhiều người tìm + lịch sử của mình', async () => {
     const { user: author } = await createUser();
-    await createVideo(author, { title: 'Mèo', hashtags: ['meo', 'fyp'] });
-    await createVideo(author, { title: 'Mèo 2', hashtags: ['meo', 'meme'] });
+    // Tìm nhiều từ phải khớp đủ các từ → tiêu đề có cả "mèo" lẫn "con" để "meo con" có kết quả
+    await createVideo(author, { title: 'Mèo con', hashtags: ['meo', 'fyp'] });
+    await createVideo(author, { title: 'Mèo con 2', hashtags: ['meo', 'meme'] });
     const [a, b, me] = await Promise.all([createUser(), createUser(), createUser()]);
     await search('meo con', a.auth);
     await search('meo con', b.auth);

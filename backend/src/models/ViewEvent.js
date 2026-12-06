@@ -22,6 +22,10 @@ const viewEventSchema = new mongoose.Schema(
       enum: ['for_you', 'following', 'profile', 'search', 'direct', 'other'],
       default: 'other',
     },
+    // Người xem đang nghe bản nào: null = âm thanh gốc, 'en' = bản lồng tiếng tiếng Anh...
+    // Lượt xem ghi trước khi có trường này không có giá trị → tính là âm thanh gốc.
+    audioLang: { type: String, default: null, maxlength: 10 },
+    captionsOn: { type: Boolean, default: false },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
 );

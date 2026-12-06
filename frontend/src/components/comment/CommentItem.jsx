@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Clock, EyeOff, Flag, Heart, Trash2 } from 'lucide-react';
+import { Clock, EyeOff, Flag, Heart, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import Avatar from '../common/Avatar';
 import RichText from '../common/RichText';
+import Menu from '../common/Menu';
 import { getReplies, likeComment } from '../../api/video.api';
 import { formatCount, timeAgo } from '../../utils/format';
 
@@ -29,8 +30,15 @@ export function ModerationBadge({ status }) {
 /**
  * canDelete(comment) -> bool ; onDelete(comment, { isReply }) -> Promise<bool đã xoá>
  * canReport(comment) -> bool ; onReport(comment): mở hộp thoại báo cáo
+ * isMine(comment) -> bool ; onEdit(comment, text) -> Promise<bình luận đã sửa | null>
+ * Trả lời một câu trả lời: server xếp nó dưới bình luận gốc (luồng chỉ 2 tầng)
  */
-export default function CommentItem({ comment, canDelete, onDelete, canReport, onReport, onReply, requireAuth, depth = 0, onRemoved }) {
+export default function CommentItem({ comment: initial, canDelete, onDelete, canReport, onReport, isMine, onEdit, onReply, requireAuth, depth = 0, onRemoved }) {
+  const [edited, setEdited] = useState(null); // bản sửa mới nhất — đè lên dữ liệu gốc
+  const comment = edited ? { ...initial, ...edited } : initial;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
   const [liked, setLiked] = useState(comment.isLiked);
   const [count, setCount] = useState(comment.likeCount);
   const [replies, setReplies] = useState(null);
@@ -51,6 +59,25 @@ export default function CommentItem({ comment, canDelete, onDelete, canReport, o
     if (ok && depth) onRemoved?.(comment);
   };
 
+  const startEdit = () => { setDraft(comment.text); setEditing(true); };
+  const save = async () => {
+    const text = draft.trim();
+    if (!text || saving) return;
+    if (text === comment.text) { setEditing(false); return; }
+    setSaving(true);
+    const c = await onEdit(comment, text);
+    setSaving(false);
+    if (c) { setEdited({ text: c.text, mentions: c.mentions, editedAt: c.editedAt, moderationStatus: c.moderationStatus }); setEditing(false); }
+  };
+
+  const mine = isMine?.(comment);
+  // Của mình: sửa + xoá. Của người khác: báo cáo (chủ video / quản trị vẫn được xoá)
+  const menu = [
+    mine && { label: 'Sửa', icon: Pencil, onClick: startEdit },
+    !mine && !hidden && canReport?.(comment) && { label: 'Báo cáo', icon: Flag, onClick: () => onReport(comment) },
+    canDelete?.(comment) && { label: 'Xoá', icon: Trash2, onClick: remove, danger: true },
+  ].filter(Boolean);
+
   const size = depth ? 28 : 36;
   return (
     <motion.li layout initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className={`group flex gap-3 py-3 ${hidden ? 'opacity-75' : ''}`}>
@@ -59,19 +86,42 @@ export default function CommentItem({ comment, canDelete, onDelete, canReport, o
         <span className="flex flex-wrap items-center gap-2">
           <Link to={`/profile/${comment.user.username}`} className="text-sm font-semibold text-fg-muted hover:text-fg">{comment.user.username}</Link>
           <ModerationBadge status={comment.moderationStatus} />
+          {menu.length > 0 && !editing && (
+            <span className="ml-auto">
+              <Menu
+                items={menu}
+                trigger={({ open, toggle }) => (
+                  <button onClick={toggle} aria-label="Tuỳ chọn bình luận" aria-expanded={open}
+                    className={`-my-1 grid h-7 w-7 place-items-center rounded-full text-fg-subtle transition hover:bg-surface-2 hover:text-fg ${open ? 'bg-surface-2 text-fg' : ''}`}>
+                    <MoreHorizontal size={17} />
+                  </button>
+                )}
+              />
+            </span>
+          )}
         </span>
-        <p className="whitespace-pre-wrap break-words text-base leading-snug"><RichText text={comment.text} mentions={comment.mentions} /></p>
+        {editing ? (
+          <div className="mt-1">
+            <textarea
+              value={draft} onChange={(e) => setDraft(e.target.value)} maxLength={500} rows={2} autoFocus
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); save(); }
+                if (e.key === 'Escape') setEditing(false);
+              }}
+              className="input !h-auto min-h-[60px] w-full resize-y !py-2 text-base"
+            />
+            <div className="mt-1.5 flex items-center justify-end gap-2 text-xs">
+              <span className="mr-auto tabular text-fg-subtle">{draft.length}/500</span>
+              <button onClick={() => setEditing(false)} className="rounded-full px-3 py-1.5 font-semibold text-fg-muted hover:bg-surface-2 hover:text-fg">Huỷ</button>
+              <button onClick={save} disabled={!draft.trim() || saving} className="btn-primary !h-auto !rounded-full !px-4 !py-1.5 !text-xs disabled:opacity-50">{saving ? 'Đang lưu…' : 'Lưu'}</button>
+            </div>
+          </div>
+        ) : (
+          <p className="whitespace-pre-wrap break-words text-base leading-snug"><RichText text={comment.text} mentions={comment.mentions} /></p>
+        )}
         <div className="mt-1 flex items-center gap-4 text-xs text-fg-muted">
-          <span>{timeAgo(comment.createdAt)}</span>
-          {!depth && !hidden && <button onClick={() => onReply(comment)} className="font-semibold hover:text-fg">Trả lời</button>}
-          {canDelete?.(comment) && (
-            <button onClick={remove} className="inline-flex items-center gap-1 opacity-0 transition hover:text-danger focus:opacity-100 group-hover:opacity-100"><Trash2 size={13} /> Xoá</button>
-          )}
-          {!hidden && canReport?.(comment) && (
-            // Điện thoại không có hover → luôn hiện (mờ); máy tính hiện khi rê chuột
-            <button onClick={() => onReport(comment)} aria-label="Báo cáo bình luận" title="Báo cáo bình luận"
-              className="inline-flex items-center gap-1 text-fg-subtle transition hover:text-danger focus:opacity-100 lg:opacity-0 lg:group-hover:opacity-100"><Flag size={13} /> <span className="hidden lg:inline">Báo cáo</span></button>
-          )}
+          <span>{timeAgo(comment.createdAt)}{comment.editedAt && <span title={`Đã sửa ${timeAgo(comment.editedAt)}`}> · đã sửa</span>}</span>
+          {!hidden && !editing && <button onClick={() => onReply(comment)} className="font-semibold hover:text-fg">Trả lời</button>}
         </div>
         {!depth && comment.replyCount > 0 && !replies && (
           <button onClick={() => getReplies(comment._id).then(setReplies).catch(() => setReplies([]))} className="mt-2 flex items-center gap-2 text-xs font-semibold text-fg-muted hover:text-fg">
@@ -81,7 +131,7 @@ export default function CommentItem({ comment, canDelete, onDelete, canReport, o
         {replies?.length > 0 && (
           <ul>
             {replies.map((r) => (
-              <CommentItem key={r._id} comment={r} canDelete={canDelete} onDelete={onDelete} canReport={canReport} onReport={onReport} onReply={onReply} requireAuth={requireAuth} depth={1}
+              <CommentItem key={r._id} comment={r} canDelete={canDelete} onDelete={onDelete} canReport={canReport} onReport={onReport} isMine={isMine} onEdit={onEdit} onReply={onReply} requireAuth={requireAuth} depth={1}
                 onRemoved={(x) => setReplies((rs) => rs.filter((y) => y._id !== x._id))} />
             ))}
           </ul>

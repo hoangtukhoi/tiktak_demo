@@ -8,7 +8,10 @@ const Comment = require('../models/Comment');
 const ContentReport = require('../models/ContentReport');
 const commentService = require('../services/comment.service');
 const notificationService = require('../services/notification.service');
+const videoService = require('../services/video.service');
 const moderationService = require('../services/commentModeration.service');
+const inboxService = require('../services/adminInbox.service');
+const analytics = require('../services/analytics.service');
 const { success, error, paginated } = require('../utils/apiResponse');
 const escapeRegex = require('../utils/escapeRegex');
 
@@ -54,7 +57,7 @@ const cleanReason = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0
 
 /**
  * Báo cho chủ nội dung biết nội dung của họ vừa bị xử lý (hoặc được khôi phục).
- * context: video_removed | video_restored | comment_hidden | comment_restored
+ * context: video_removed | video_restored | video_approved | comment_hidden | comment_restored
  * Không bao giờ làm hỏng thao tác chính nếu gửi lỗi.
  */
 const notifyModeration = async (userId, context, { videoId, videoThumbnail, commentId, excerpt, reason } = {}) => {
@@ -80,6 +83,9 @@ const resolveContentReports = (targetType, targetId, adminId, resolution) =>
     { $set: { status: 'resolved', resolution, resolvedBy: adminId, resolvedAt: new Date() } }
   );
 
+/** _id các video chủ đã xoá — loại khỏi mọi hàng chờ / bộ đếm kiểm duyệt */
+const deletedVideoIds = () => Video.distinct('_id', { status: 'deleted' });
+
 /** Đóng mọi báo cáo đang mở của 1 video sau khi admin xử lý */
 const resolveReports = (videoId, adminId, resolution) =>
   Report.updateMany(
@@ -97,9 +103,10 @@ const resolveReports = (videoId, adminId, resolution) =>
  */
 exports.getStats = async (req, res) => {
   try {
-    // Run all aggregations concurrently for performance
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    // Nửa đêm theo giờ Việt Nam (máy chủ chạy UTC)
+    const startOfToday = analytics._internals.startOfLocalDay(new Date());
+    const deletedIds = await deletedVideoIds();
+    const liveVideo = { status: { $ne: 'deleted' } };
 
     const [
       totalUsers,
@@ -111,14 +118,15 @@ exports.getStats = async (req, res) => {
     ] = await Promise.all([
       User.countDocuments(),
       User.countDocuments({ createdAt: { $gte: startOfToday } }),
-      Video.countDocuments(),
-      // Sum all viewCount fields across the entire Video collection
+      Video.countDocuments(liveVideo),
+      // Tổng lượt xem của các video chưa bị xoá
       Video.aggregate([
+        { $match: liveVideo },
         { $group: { _id: null, total: { $sum: '$viewCount' } } },
       ]),
-      // Báo cáo cũ (chưa có trường status) cũng tính là chưa xử lý
-      Report.countDocuments({ status: { $ne: 'resolved' } }),
-      Video.countDocuments({ moderationStatus: 'flagged' }),
+      // Báo cáo cũ (chưa có trường status) cũng tính là chưa xử lý; bỏ video chủ đã xoá
+      Report.countDocuments({ status: { $ne: 'resolved' }, videoId: { $nin: deletedIds } }),
+      Video.countDocuments({ ...liveVideo, moderationStatus: 'flagged' }),
     ]);
     // Báo cáo bình luận / tài khoản: đếm số đối tượng đang bị báo cáo
     const [commentReportAgg, userReportAgg, bannedUsers] = await Promise.all([
@@ -149,6 +157,41 @@ exports.getStats = async (req, res) => {
   } catch (err) {
     console.error('[Admin] getStats error:', err);
     return error(res, 'Failed to fetch stats', 500);
+  }
+};
+
+/**
+ * GET /admin/overview — trang Tổng quan (admin + kiểm duyệt viên)
+ */
+exports.getOverview = async (req, res) => {
+  try {
+    const overviewService = require('../services/adminOverview.service');
+    return success(res, await overviewService.getOverview(req.user.role));
+  } catch (err) {
+    console.error('[Admin] getOverview error:', err);
+    return error(res, 'Failed to fetch overview', 500);
+  }
+};
+
+/**
+ * GET /admin/inbox?type=all|held|videoReports|comments|contentReports|scanning&page=&limit=&search=
+ * Hộp thư kiểm duyệt: mọi việc cần xử lý, cũ nhất lên đầu. Trả thêm `counts` cho từng chip lọc.
+ */
+exports.getInbox = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const r = await inboxService.getInbox({ type: req.query.type, page, limit, search });
+    return res.status(200).json({
+      success: true,
+      data: r.items,
+      counts: r.counts,
+      pagination: buildPagination(r.page, limit, r.total),
+    });
+  } catch (err) {
+    console.error('[Admin] getInbox error:', err);
+    return error(res, 'Failed to fetch inbox', 500);
   }
 };
 
@@ -466,7 +509,9 @@ exports.approveVideo = async (req, res) => {
     }
 
     const previousStatus = video.moderationStatus;
+    const wasHeld = video.moderationHold;
     video.moderationStatus = 'approved';
+    video.moderationHold = false;
     // Clear flag metadata when explicitly approved by an admin
     video.flagReason = null;
     video.removeReason = null;
@@ -479,6 +524,14 @@ exports.approveVideo = async (req, res) => {
       await notifyModeration(video.userId?._id || video.userId, 'video_restored', {
         videoId: video._id, videoThumbnail: video.thumbnailUrl, excerpt: video.title,
       });
+    } else if (wasHeld) {
+      await notifyModeration(video.userId?._id || video.userId, 'video_approved', {
+        videoId: video._id, videoThumbnail: video.thumbnailUrl, excerpt: video.title,
+      });
+    }
+    if (wasHeld) {
+      await videoService.resumeHeldVideo(video._id)
+        .catch((err) => console.error('[Admin] resumeHeldVideo error:', err.message));
     }
 
     await createAuditLog({
@@ -490,6 +543,9 @@ exports.approveVideo = async (req, res) => {
         title: video.title,
         uploader: video.userId?.username,
         previousStatus,
+        wasHeld,
+        // "Giữ video" khi đang có báo cáo = bỏ qua các báo cáo đó
+        ...(openReports ? { dismissedReports: openReports } : {}),
       },
     });
 
@@ -511,7 +567,7 @@ exports.getFlaggedVideos = async (req, res) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
     const skip = (page - 1) * limit;
 
-    const filter = { moderationStatus: 'flagged' };
+    const filter = { moderationStatus: 'flagged', status: { $ne: 'deleted' } };
 
     const [videos, total] = await Promise.all([
       Video.find(filter)
@@ -569,7 +625,8 @@ exports.getReports = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
     const status = req.query.status === 'resolved' ? 'resolved' : 'open';
-    const match = status === 'open' ? { status: { $ne: 'resolved' } } : { status: 'resolved' };
+    // Bỏ video chủ đã xoá ngay trong $match để tổng số và phân trang đúng
+    const match = { ...(status === 'open' ? { status: { $ne: 'resolved' } } : { status: 'resolved' }), videoId: { $nin: await deletedVideoIds() } };
 
     const [groups, totalAgg] = await Promise.all([
       Report.aggregate([
@@ -713,7 +770,11 @@ const reviewComment = (target) => async (req, res) => {
       await notifyModeration(updated.userId, 'comment_hidden', {
         videoId: updated.videoId, commentId: updated._id, excerpt: updated.content, reason,
       });
-    } else if (!wasPublic) {
+    } else {
+      // Duyệt cho hiện → các báo cáo đang mở của bình luận coi như không vi phạm
+      await resolveContentReports('comment', updated._id, req.user._id, 'dismissed');
+    }
+    if (target === 'approved' && !wasPublic) {
       await notifyModeration(updated.userId, 'comment_restored', {
         videoId: updated.videoId, commentId: updated._id, excerpt: updated.content,
       });

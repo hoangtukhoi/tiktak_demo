@@ -17,6 +17,8 @@ const videoSchema = new mongoose.Schema(
     width: { type: Number, default: 0 },
     height: { type: Number, default: 0 },
     sizeBytes: { type: Number, default: 0 },
+    // Lần đầu xử lý xong (quét + nén) — đo thời gian chuyển mã; video cũ không có trường này
+    processedAt: { type: Date, default: null },
     // Trạng thái xử lý
     status: {
       type: String,
@@ -34,6 +36,15 @@ const videoSchema = new mongoose.Schema(
     removeReason: { type: String, default: null, maxlength: 300 },
     // Chủ video đang bị khoá tài khoản → video ẩn với mọi người (đặt lúc khoá / gỡ lúc mở khoá)
     authorBanned: { type: Boolean, default: false },
+    // Kiểm duyệt tự động giữ lại (chờ duyệt / bị chặn) → chỉ chủ video và admin xem được, gỡ khi admin duyệt.
+    // Khác với 'flagged' do báo cáo: video bị báo cáo vẫn xem được cho tới khi admin gỡ.
+    moderationHold: { type: Boolean, default: false },
+    moderation: {
+      // Điểm NSFW cao nhất trong các khung hình (0–1)
+      score: { type: Number, default: null },
+      // model | none (chưa quét được)
+      source: { type: String, default: null },
+    },
     reportCount: { type: Number, default: 0 },
     // Tương tác
     viewCount: { type: Number, default: 0 },
@@ -75,7 +86,10 @@ const videoSchema = new mongoose.Schema(
     // Đã gửi thông báo tag (@) cho video hẹn giờ lúc tới giờ đăng chưa
     scheduledNotifiedAt: { type: Date, default: null },
     // Tuỳ chọn AI khi tải lên
+    // Ngôn ngữ nói trong video: AI tự nhận diện khi tạo phụ đề gốc (models/Caption.js),
+    // trừ khi người đăng tự chọn lúc tải lên (sourceLangManual = true)
     sourceLang: { type: String, default: 'vi', maxlength: 10 },
+    sourceLangManual: { type: Boolean, default: false },
     autoCaption: { type: Boolean, default: false },
     dubLangs: [{ type: String, maxlength: 10 }],
     // Ghim lên đầu hồ sơ (tối đa 3 video / người); null = không ghim
@@ -86,6 +100,17 @@ const videoSchema = new mongoose.Schema(
     duetOfVideoId: { type: mongoose.Schema.Types.ObjectId, ref: 'Video', default: null },
     // Audio tracks đã dịch (tham chiếu sang AudioTrack)
     audioTracks: [{ type: mongoose.Schema.Types.ObjectId, ref: 'AudioTrack' }],
+
+    // ── Tìm kiếm (searchIndex.service tự cập nhật, không sửa tay) ──
+    // Chữ thường, bỏ dấu: tiêu đề | hashtag | tác giả | mô tả | đầu phụ đề → tìm không dấu, gõ dở
+    searchText: { type: String, default: null, select: false },
+    captionText: { type: String, default: null, select: false }, // đầu phụ đề gốc (Atlas Search)
+    authorName: { type: String, default: null }, // username tác giả lúc lập chỉ mục
+    searchIndexedAt: { type: Date, default: null },
+    // Vector nội dung (multilingual-e5-small, 384 số) — tìm theo ý nghĩa
+    embedding: { type: [Number], default: undefined, select: false },
+    embeddingHash: { type: String, default: null, select: false }, // băm văn bản đã nhúng → biết khi nào cần làm lại
+    embeddingTriedAt: { type: Date, default: null, select: false },
   },
   { timestamps: true }
 );
@@ -110,11 +135,48 @@ videoSchema.pre('validate', function syncVisibilityHook(next) {
   next();
 });
 
+// ── Giữ chỉ mục tìm kiếm khớp với nội dung (services/searchIndex.service.js) ──
+const TEXT_FIELDS = ['title', 'description', 'hashtags'];
+// Tạo / lưu video: tính chữ tìm kiếm ngay (để video vừa đăng tìm được luôn)
+videoSchema.pre('save', async function indexForSearch(next) {
+  if (!this.isNew && !TEXT_FIELDS.some((f) => this.isModified(f))) return next();
+  try {
+    if (!this.authorName && this.userId) {
+      const u = await mongoose.model('User').findById(this.userId).select('username').lean();
+      this.authorName = u?.username || null;
+    }
+    const { buildSearchText } = require('../services/searchIndex.service');
+    this.searchText = buildSearchText(this, this.authorName, this.captionText);
+    this.searchIndexedAt = new Date();
+    // Nội dung đổi → vòng quét tạo lại vector (vector cũ vẫn dùng tới khi có vector mới)
+    if (!this.isNew) { this.embeddingHash = null; this.embeddingTriedAt = null; }
+  } catch (err) {
+    console.warn('[Video] Lập chỉ mục tìm kiếm lỗi:', err.message);
+  }
+  return next();
+});
+// Sửa tiêu đề / mô tả / hashtag bằng update → đánh dấu để làm lại chỉ mục
+const touchesText = (u) => u && TEXT_FIELDS.some((f) => f in u || (u.$set && f in u.$set) || (u.$push && f in u.$push) || (u.$addToSet && f in u.$addToSet) || (u.$pull && f in u.$pull));
+videoSchema.pre(['findOneAndUpdate', 'updateOne', 'updateMany'], function markSearchStale(next) {
+  const u = this.getUpdate();
+  if (touchesText(u)) {
+    this.setUpdate({ ...u, $set: { ...(u.$set || {}), searchIndexedAt: null } });
+    this._searchStale = true;
+  }
+  next();
+});
+// findOneAndUpdate (sửa video) → làm lại ngay, không chờ vòng quét
+videoSchema.post('findOneAndUpdate', function reindexEdited(doc) {
+  if (!doc || !this._searchStale) return;
+  require('../services/searchIndex.service').refreshVideo(doc._id).catch(() => {});
+});
+
 // Index tìm kiếm
 videoSchema.index({ title: 'text', description: 'text', hashtags: 'text' });
 videoSchema.index({ userId: 1 });
 videoSchema.index({ userId: 1, pinnedAt: -1, _id: -1 });
 videoSchema.index({ status: 1, isPrivate: 1, createdAt: -1 });
 videoSchema.index({ hashtags: 1 });
+videoSchema.index({ searchIndexedAt: 1 });
 
 module.exports = mongoose.model('Video', videoSchema);

@@ -74,3 +74,4 @@ ai-service/models/
 # Video mẫu tải từ Pexels + tài khoản creator (npm run seed:videos)
 backend/seed-videos/
 .seed-accounts.json
+loadtest/results/

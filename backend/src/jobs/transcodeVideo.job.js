@@ -10,6 +10,7 @@ const Video = require('../models/Video');
 const User = require('../models/User');
 const storageService = require('../services/storage.service');
 const notificationService = require('../services/notification.service');
+const { moderateVideo } = require('../services/videoModeration.service');
 const { emitToUser } = require('../sockets/notification.socket');
 const { setProgress } = require('./queue');
 
@@ -97,16 +98,36 @@ function extractThumbnail(input, folder) {
   });
 }
 
+/** Tải ảnh bìa người đăng tự chọn về để kiểm duyệt cùng khung hình */
+async function downloadCover(video, workDir) {
+  if (!video.customThumbnail || !video.thumbnailUrl) return null;
+  const key = storageService.keyFromUrl(video.thumbnailUrl, storageService.BUCKETS.THUMBNAILS);
+  if (!key) throw new Error('không đọc được ảnh bìa');
+  return storageService.downloadToFile(storageService.BUCKETS.THUMBNAILS, key, path.join(workDir, 'cover'));
+}
+
+/** Báo cho chủ video kết quả kiểm duyệt tự động */
+const notifyModeration = (video, context, reason) =>
+  notificationService
+    .createNotification(video.userId, 'moderation', {
+      context,
+      videoId: video._id,
+      excerpt: String(video.title || '').slice(0, 120),
+      reason: reason || undefined,
+    })
+    .catch((err) => console.warn('[transcode] moderation notify failed:', err.message));
+
 async function processTranscodeJob(job) {
   const { videoId, sourceKey, sourceBucket } = job.data;
   const video = await Video.findById(videoId);
   if (!video) throw new Error(`Không tìm thấy video ${videoId}`);
   if (video.status === 'deleted') return { videoId, status: 'deleted' };
 
-  const report = async (percent, message) => {
+  // stage: 'review' khi đang kiểm duyệt (trang Tải lên dùng để hiện đúng bước)
+  const report = async (percent, message, stage = 'process') => {
     const p = Math.round(percent);
     await job.updateProgress(p);
-    await setProgress(job.id, { status: 'processing', percent: p, message, videoId });
+    await setProgress(job.id, { status: 'processing', stage, percent: p, message, videoId });
     emitToUser(video.userId, 'transcode:progress', { videoId, percent: p, message });
   };
 
@@ -116,18 +137,68 @@ async function processTranscodeJob(job) {
     if (video.status !== 'ready') await Video.findByIdAndUpdate(videoId, { status: 'processing' });
     await report(5, 'Đang chuẩn bị xử lý video');
 
+    // Chạy lại (retry hoặc script retranscode) trên video đã ready thì không kiểm duyệt lại
+    const firstTime = video.status !== 'ready';
     const updates = {};
+    let modUpdates = null; // kết quả quét (moderationStatus / hold / flagReason)
     let thumbnailUrl = video.thumbnailUrl || null;
+    let localSource = null;
+    let meta = null;
 
     if ((await checkFfmpeg()) && sourceKey) {
       await report(10, 'Đang tải file video để xử lý');
-      const localSource = path.join(workDir, 'source' + (path.extname(sourceKey) || '.mp4'));
+      localSource = path.join(workDir, 'source' + (path.extname(sourceKey) || '.mp4'));
       await storageService.downloadToFile(sourceBucket || storageService.BUCKETS.VIDEOS, sourceKey, localSource);
 
-      await report(20, 'Đang đọc thông tin video');
-      const meta = await probe(localSource);
+      await report(15, 'Đang đọc thông tin video');
+      meta = await probe(localSource);
       if (meta && !meta.hasVideo) throw new Error('File tải lên không có luồng video');
+    }
 
+    // ── Kiểm duyệt hình ảnh trước khi nén ──
+    let verdict = null;
+    if (firstTime) {
+      await report(20, 'Đang quét nội dung video', 'review');
+      verdict = await moderateVideo({
+        source: localSource,
+        workDir,
+        durationMs: meta?.durationMs,
+        loadCover: () => downloadCover(video, workDir),
+      });
+      // Điểm quét luôn được lưu (để thống kê), còn kết quả kiểm duyệt chỉ áp khi chưa ai quyết định
+      updates.moderation = { score: verdict.score, source: verdict.source };
+      modUpdates = {
+        moderationStatus: verdict.status,
+        moderationHold: verdict.status !== 'approved',
+        flagReason: verdict.reason,
+      };
+      // Admin đã duyệt / gỡ video trong lúc đang quét → giữ quyết định của admin
+      const fresh = await Video.findById(videoId).select('moderationStatus').lean();
+      if (fresh && fresh.moderationStatus !== 'pending') {
+        modUpdates = null;
+        verdict = { ...verdict, status: fresh.moderationStatus, overridden: true };
+      }
+    }
+
+    if (verdict?.status === 'removed' && modUpdates) {
+      // Bị chặn → không nén, không lồng tiếng. Vẫn để 'ready' như video admin gỡ để admin xem lại và khôi phục được.
+      // Điều kiện moderationStatus 'pending' nằm ngay trong filter: admin bấm đúng lúc này thì quyết định của admin thắng.
+      const blocked = await Video.findOneAndUpdate(
+        { _id: videoId, status: { $ne: 'deleted' }, moderationStatus: 'pending' },
+        { ...updates, ...modUpdates, status: 'ready', processedAt: new Date() }
+      );
+      if (blocked) {
+        if (blocked.status !== 'ready') {
+          await User.findByIdAndUpdate(video.userId, { $inc: { videoCount: 1 } });
+          await notifyModeration(video, 'video_removed', verdict.reason);
+        }
+        await setProgress(job.id, { status: 'completed', percent: 100, message: 'Video vi phạm tiêu chuẩn cộng đồng', videoId });
+        return { videoId, status: 'removed' };
+      }
+      modUpdates = null; // admin vừa quyết định → xử lý tiếp như bình thường
+    }
+
+    if (localSource) {
       await report(25, 'Đang tạo ảnh bìa');
       // Ảnh bìa người đăng tự chọn thì giữ nguyên
       const thumbLocal = video.customThumbnail && thumbnailUrl ? null : await extractThumbnail(localSource, workDir);
@@ -179,17 +250,25 @@ async function processTranscodeJob(job) {
 
     await report(95, 'Đang cập nhật trạng thái');
 
-    // Video lần đầu sẵn sàng: đặt ready + duyệt tự động + tăng videoCount (một lần).
+    // Video lần đầu sẵn sàng: đặt ready + kết quả kiểm duyệt + tăng videoCount (một lần).
     // Chạy lại (retry hoặc script retranscode) chỉ cập nhật URL/metadata,
     // không đụng tới moderationStatus (tránh "gỡ cờ" video đang bị flag/removed).
-    const firstTime = video.status !== 'ready';
-    const prev = await Video.findOneAndUpdate(
-      { _id: videoId, status: { $ne: 'deleted' } },
-      firstTime ? { ...updates, status: 'ready', moderationStatus: 'approved' } : updates
-    );
+    // Kết quả quét chỉ ghi khi video vẫn 'pending' (điều kiện trong filter). Admin đã quyết định
+    // trong lúc quét → filter không khớp → ghi lại phần còn lại, giữ nguyên quyết định của admin.
+    const base = firstTime ? { ...updates, status: 'ready', processedAt: new Date() } : updates;
+    let prev = null;
+    if (modUpdates) {
+      prev = await Video.findOneAndUpdate(
+        { _id: videoId, status: { $ne: 'deleted' }, moderationStatus: 'pending' },
+        { ...base, ...modUpdates }
+      );
+    }
+    if (!prev) prev = await Video.findOneAndUpdate({ _id: videoId, status: { $ne: 'deleted' } }, base);
     if (prev && prev.status !== 'ready') {
       await User.findByIdAndUpdate(video.userId, { $inc: { videoCount: 1 } });
     }
+    // Trạng thái kiểm duyệt thật sau khi ghi (có thể là quyết định của admin)
+    const after = prev ? await Video.findById(videoId).select('moderationStatus moderationHold').lean() : null;
 
     await report(100, 'Xử lý video hoàn tất');
     await setProgress(job.id, {
@@ -201,7 +280,12 @@ async function processTranscodeJob(job) {
       thumbnailUrl,
     });
 
-    if (prev && prev.status !== 'ready') {
+    if (prev && prev.status !== 'ready' && after?.moderationStatus === 'removed') {
+      // Admin đã gỡ trong lúc quét → không báo "sẵn sàng", không lồng tiếng
+    } else if (prev && prev.status !== 'ready' && after?.moderationHold) {
+      // Chờ admin duyệt: thông báo cho người được tag và lồng tiếng chạy sau khi duyệt (admin.controller)
+      await notifyModeration(video, 'video_pending');
+    } else if (prev && prev.status !== 'ready') {
       await notificationService
         .createNotification(video.userId, 'video_ready', {
           videoId: video._id,
@@ -215,6 +299,13 @@ async function processTranscodeJob(job) {
         await require('../services/video.service')
           .notifyVideoMentions(readyVideo)
           .catch((err) => console.warn('[transcode] mention notify failed:', err.message));
+      }
+      // Phụ đề gốc: nhận diện ngôn ngữ + lời thoại. Xếp hàng TRƯỚC lồng tiếng để bản dịch dùng lại.
+      // Người đăng tắt "Tạo phụ đề tự động" và không chọn lồng tiếng → chỉ tạo khi người xem bật phụ đề.
+      if (readyVideo && (readyVideo.autoCaption || readyVideo.dubLangs?.length)) {
+        await require('../services/captions.service')
+          .queueCaptions(readyVideo)
+          .catch((err) => console.warn('[transcode] queue captions failed:', err.message));
       }
       // Lồng tiếng tự động các ngôn ngữ đã chọn lúc tải lên (bản nháp thì chờ tới khi đăng)
       if (readyVideo?.dubLangs?.length && !readyVideo.isDraft) {

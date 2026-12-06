@@ -12,6 +12,13 @@ const withReports = (v) => ({ ...v, reports: v.reports || [] });
 
 // routes/admin.routes.js — admin + kiểm duyệt viên (moderator); mục ghi "chỉ admin" thì moderator bị 403
 export const getStats = () => api.get('/admin/stats').then(d);
+/** Tổng quan: { todo, today, models, queues, recentLogs } */
+export const getOverview = () => api.get('/admin/overview').then(d);
+/**
+ * Hộp thư kiểm duyệt. params: { type: all | held | videoReports | comments | contentReports | scanning, page, search }
+ * → { items, counts, page, totalPages, total }
+ */
+export const getInbox = (params) => api.get('/admin/inbox', { params: clean(params) }).then((r) => ({ ...paged()(r), counts: r.data.counts || {} }));
 
 // ── Người dùng ──  params: { page, search, role, status: banned | active | verified }
 export const getUsers = (params) => api.get('/admin/users', { params: clean(params) }).then(paged());
@@ -45,5 +52,5 @@ export const rejectComment = (id, reason) => api.post(`/admin/comments/${id}/rej
 /** Bộ kiểm duyệt đang chạy bằng gì: { mode, engine: model | keyword | off, reviewThreshold, rejectThreshold, model?, reason? } */
 export const getModerationStatus = () => api.get('/admin/moderation/status').then(d);
 
-// ── Nhật ký (chỉ admin) ──  params: { page, action }
+// ── Nhật ký (chỉ admin) ──  params: { page, action, adminId }
 export const getAuditLogs = (params) => api.get('/admin/audit-logs', { params: clean(params) }).then(paged());

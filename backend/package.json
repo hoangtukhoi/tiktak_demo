@@ -10,6 +10,7 @@
     "seed": "node src/scripts/seed.js",
     "create:admin": "node src/scripts/createAdmin.js",
     "retranscode": "node src/scripts/retranscode.js",
+    "captions:backfill": "node src/scripts/backfillCaptions.js",
     "seed:analytics": "node src/scripts/seedAnalytics.js",
     "bot": "node src/scripts/bot.js",
     "seed:videos": "node src/scripts/seedVideos.js",

@@ -16,6 +16,11 @@ const searchLogSchema = new mongoose.Schema(
     resultCount: { type: Number, default: 0 },
     // Video bấm vào từ trang kết quả (trong 30 phút sau khi tìm)
     clicks: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Video' }],
+    // Id các kết quả đầu (tối đa 20) → tính vị trí của video được bấm
+    results: { type: [{ type: mongoose.Schema.Types.ObjectId }], default: undefined },
+    engine: { type: String, default: null }, // atlas | basic
+    semanticHits: { type: Number, default: 0 }, // số video tìm được theo ý nghĩa
+    correctedTo: { type: String, default: null, maxlength: 100 }, // 0 kết quả → đã tự tìm theo từ sửa lỗi gõ
     // Người dùng xoá khỏi "Tìm kiếm gần đây" → ẩn khỏi lịch sử, vẫn tính vào thống kê từ khoá phổ biến
     hiddenAt: { type: Date, default: null },
   },

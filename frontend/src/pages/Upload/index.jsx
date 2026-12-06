@@ -9,7 +9,7 @@ import Avatar from '../../components/common/Avatar';
 import Spinner from '../../components/common/Spinner';
 import useAuth from '../../hooks/useAuth';
 import { createVideo, getProgressSSE, getVideo, uploadVideoFile } from '../../api/video.api';
-import { getSupportedLanguages, requestDubbing } from '../../api/dubbing.api';
+import { getSupportedLanguages } from '../../api/dubbing.api';
 import { mentionSuggest } from '../../api/video.api';
 import { errMsg, USE_MOCK } from '../../api/axiosClient';
 import { formatDuration, parseHashtags } from '../../utils/format';
@@ -17,7 +17,7 @@ import { VISIBILITY } from '../../utils/constants';
 
 const POLL_MS = 2000;
 const POLL_LIMIT = 90;
-const STEPS = [['upload', 'Tải lên'], ['process', 'Xử lý video'], ['review', 'Kiểm duyệt nội dung'], ['done', 'Hoàn tất']];
+const STEPS = [['upload', 'Tải lên'], ['review', 'Kiểm duyệt nội dung'], ['process', 'Xử lý video'], ['done', 'Hoàn tất']];
 
 function Section({ title, hint, children }) {
   return (
@@ -129,7 +129,7 @@ function Preview({ url, cover, title, tags, user }) {
   );
 }
 
-const DEFAULTS = { title: '', description: '', tags: '', visibility: 'public', allowComment: true, allowDuet: true, schedule: false, scheduledAt: '', sourceLang: 'vi', autoCaption: true };
+const DEFAULTS = { title: '', description: '', tags: '', visibility: 'public', allowComment: true, allowDuet: true, schedule: false, scheduledAt: '', sourceLang: 'auto', autoCaption: true };
 const minSchedule = () => new Date(Date.now() + 15 * 60e3 - new Date().getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
 
 export default function Upload() {
@@ -141,7 +141,7 @@ export default function Upload() {
   const [cover, setCover] = useState(null);
   const [langs, setLangs] = useState([]);
   const [dubLangs, setDubLangs] = useState([]);
-  const [step, setStep] = useState(null); // null | upload | process | review | done | failed
+  const [step, setStep] = useState(null); // null | upload | review | process | done | failed
   const [pct, setPct] = useState(0);
   const [detail, setDetail] = useState('');
   const [result, setResult] = useState(null); // { id, kind: posted|scheduled|draft|flagged }
@@ -159,7 +159,8 @@ export default function Upload() {
   const finish = (id, v, kind) => {
     cleanup.current();
     setStep('done');
-    if (kind !== 'draft' && v?.moderationStatus !== 'removed') dubLangs.forEach((l) => requestDubbing(id, l, f.sourceLang).catch(() => {}));
+    // Lồng tiếng các ngôn ngữ đã chọn do backend tự làm khi video xử lý xong
+    // (sau bước nhận diện ngôn ngữ + phụ đề gốc; video chờ duyệt thì sau khi admin duyệt)
     setResult({ id, kind });
   };
 
@@ -212,9 +213,9 @@ export default function Upload() {
         id = (await createVideo(fields))._id;
         toast('Máy chủ chưa hỗ trợ upload file, đã tạo bản ghi video');
       }
-      setPct(100); setStep('process');
+      setPct(100); setStep('review');
       if (jobId && !USE_MOCK) {
-        const es = getProgressSSE(jobId, (d) => d.step && setDetail(d.step), () => watch(id, kind), () => watch(id, kind));
+        const es = getProgressSSE(jobId, (d) => { if (d.step) setDetail(d.step); if (d.stage) setStep(d.stage); }, () => watch(id, kind), () => watch(id, kind));
         cleanup.current = () => es.close();
       } else watch(id, kind);
     } catch (e) {
@@ -254,7 +255,7 @@ export default function Upload() {
 
       <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_280px]">
         <div className="space-y-4">
-          {step && <Stepper step={step === 'failed' ? 'process' : step} pct={pct} detail={step === 'failed' || step === 'done' ? '' : detail} />}
+          {step && step !== 'failed' && <Stepper step={step} pct={pct} detail={step === 'done' ? '' : detail} />}
 
           {step === 'failed' && (
             <div role="alert" className="card flex items-center justify-between gap-4 border-danger/40 p-5">
@@ -266,7 +267,7 @@ export default function Upload() {
           {result ? (
             <div className="card p-6">
               <h2 className="text-lg font-bold">{RESULT[result.kind][0]}</h2>
-              <p className="mt-1 text-fg-muted">{RESULT[result.kind][1]}{dubLangs.length > 0 && result.kind !== 'draft' ? ` AI đang lồng tiếng sang ${dubLangs.length} ngôn ngữ.` : ''}</p>
+              <p className="mt-1 text-fg-muted">{RESULT[result.kind][1]}{dubLangs.length > 0 && !['draft', 'flagged'].includes(result.kind) ? ` AI đang lồng tiếng sang ${dubLangs.length} ngôn ngữ.` : ''}</p>
               <div className="mt-5 flex flex-wrap gap-2">
                 {result.kind !== 'draft' && <Link to={`/watch/${result.id}`} className="btn-primary">Xem video</Link>}
                 <Link to={`/profile/${user?.username}`} className="btn-outline">Tới hồ sơ</Link>
@@ -316,10 +317,12 @@ export default function Upload() {
                 <label className="block">
                   <span className="label">Ngôn ngữ nói trong video</span>
                   <select className="input" value={f.sourceLang} onChange={set('sourceLang')}>
-                    {(langs.length ? langs : [{ code: 'vi', name: 'Tiếng Việt' }]).map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
+                    <option value="auto">Tự nhận diện (khuyên dùng)</option>
+                    {langs.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
                   </select>
+                  <p className="hint">AI nghe lời thoại để biết video nói tiếng gì, rồi tạo phụ đề gốc và dịch từ đó.</p>
                 </label>
-                <Switch label="Tạo phụ đề tự động" hint="Nhận dạng giọng nói và tạo phụ đề cho video" checked={f.autoCaption} onChange={set('autoCaption')} />
+                <Switch label="Tạo phụ đề tự động" hint="Nhận dạng giọng nói và tạo phụ đề gốc cho video (người xem bật bằng nút Phụ đề)" checked={f.autoCaption} onChange={set('autoCaption')} />
                 {langs.length > 0 && (
                   <div>
                     <span className="label">Lồng tiếng sẵn sang</span>

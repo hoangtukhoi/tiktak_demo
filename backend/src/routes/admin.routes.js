@@ -15,7 +15,11 @@ const adminOnly = requireRole('admin');
 
 // ── Dashboard ──────────────────────────────────────────────────────────────
 router.get('/stats', adminController.getStats);
+router.get('/overview', adminController.getOverview);
+router.get('/inbox', adminController.getInbox);
 router.get('/analytics', adminOnly, analyticsController.getAdminAnalytics);
+router.get('/analytics/ai', adminOnly, analyticsController.getAdminAIAnalytics);
+router.get('/analytics/export', adminOnly, analyticsController.exportAdminAnalytics);
 router.get('/analytics/videos/:id', analyticsController.getAdminVideoAnalytics);
 
 // ── User management ────────────────────────────────────────────────────────

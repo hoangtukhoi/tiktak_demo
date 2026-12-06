@@ -1,6 +1,7 @@
 const { Worker } = require('bullmq');
 const redis = require('../config/redis');
 const { runDubbingPipeline } = require('../services/ai/dubbingPipeline.service');
+const { generateCaptions } = require('../services/captions.service');
 
 let workerInstance = null;
 
@@ -9,6 +10,11 @@ exports.startDubbingWorker = () => {
   workerInstance = new Worker(
     'video-dubbing',
     async (job) => {
+      // Cùng hàng đợi (mỗi lúc 1 việc nặng): 'caption' = phụ đề gốc, còn lại = lồng tiếng
+      if (job.name === 'caption') {
+        await generateCaptions(job.data.videoId);
+        return;
+      }
       await runDubbingPipeline(job.data.audioTrackId, (progress) => job.updateProgress(progress));
     },
     {

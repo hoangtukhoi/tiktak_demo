@@ -7,7 +7,7 @@ import CommentItem from './CommentItem';
 import CommentInput from './CommentInput';
 import ReportDialog from '../common/ReportDialog';
 import useAuth from '../../hooks/useAuth';
-import { createComment, deleteComment, getComments } from '../../api/video.api';
+import { createComment, deleteComment, getComments, updateComment } from '../../api/video.api';
 import { errMsg } from '../../api/axiosClient';
 
 /**
@@ -38,8 +38,10 @@ export default function CommentList({ videoId, videoOwnerId, allowComment = true
       const withUser = { ...c, user: c.user?.username ? c.user : user, createdAt: c.createdAt || new Date().toISOString() };
       const visible = c.moderationStatus === 'approved';
       if (replyTo) {
+        // Trả lời một câu trả lời → server xếp dưới bình luận gốc, nên tăng replyCount của gốc.
         // Trả lời đang chờ duyệt chưa được tính vào replyCount
-        if (visible) setComments((cs) => cs.map((x) => (x._id === replyTo._id ? { ...x, replyCount: x.replyCount + 1 } : x)));
+        const rootId = replyTo.parentId || replyTo._id;
+        if (visible) setComments((cs) => cs.map((x) => (x._id === rootId ? { ...x, replyCount: x.replyCount + 1 } : x)));
         setReplyTo(null);
       } else setComments((cs) => [withUser, ...(cs || [])]);
       if (visible) onCountChange?.(1);
@@ -58,6 +60,25 @@ export default function CommentList({ videoId, videoOwnerId, allowComment = true
   // Báo cáo bình luận của người khác (admin / kiểm duyệt viên đã có công cụ riêng)
   const canReport = (c) => !isStaff && c.user?._id !== user?._id;
   const report = (c) => requireAuth('Đăng nhập để báo cáo') && setReporting(c);
+  // Chỉ người viết được sửa bình luận của mình
+  const isMine = (c) => Boolean(user && c.user?._id === user._id);
+
+  const edit = async (c, text) => {
+    try {
+      const u = await updateComment(c._id, text);
+      // Sửa làm bình luận đổi trạng thái hiển thị → cập nhật tổng số bình luận
+      const was = c.moderationStatus === 'approved';
+      const now = u.moderationStatus === 'approved';
+      if (was !== now) onCountChange?.(now ? 1 : -1);
+      if (u.moderationStatus === 'pending') toast('Bình luận đã sửa đang chờ duyệt — chỉ bạn thấy cho tới khi được duyệt', { duration: 4000 });
+      else if (u.moderationStatus === 'rejected') toast.error('Nội dung mới có thể vi phạm tiêu chuẩn cộng đồng nên bình luận đã bị ẩn');
+      else toast.success('Đã sửa bình luận');
+      return u;
+    } catch (e) {
+      toast.error(errMsg(e, 'Không sửa được bình luận'));
+      return null;
+    }
+  };
 
   const remove = async (c, { isReply = false } = {}) => {
     if (!confirm('Xoá bình luận này?')) return false;
@@ -79,7 +100,7 @@ export default function CommentList({ videoId, videoOwnerId, allowComment = true
           <ul className="divide-y divide-line">
             <AnimatePresence initial={false}>
               {comments.map((c) => (
-                <CommentItem key={c._id} comment={c} canDelete={canDelete} onDelete={remove} canReport={canReport} onReport={report} onReply={setReplyTo} requireAuth={requireAuth} />
+                <CommentItem key={c._id} comment={c} canDelete={canDelete} onDelete={remove} canReport={canReport} onReport={report} isMine={isMine} onEdit={edit} onReply={setReplyTo} requireAuth={requireAuth} />
               ))}
             </AnimatePresence>
           </ul>

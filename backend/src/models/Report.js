@@ -41,8 +41,8 @@ const reportSchema = new mongoose.Schema(
     // Mô tả thêm của người báo cáo (không bắt buộc)
     note: { type: String, trim: true, maxlength: 300, default: '' },
     status: { type: String, enum: ['open', 'resolved'], default: 'open' },
-    // Kết quả xử lý: 'kept' (video không vi phạm) | 'removed' (đã gỡ video)
-    resolution: { type: String, enum: ['kept', 'removed', null], default: null },
+    // Kết quả xử lý: 'kept' (video không vi phạm) | 'removed' (đã gỡ video) | 'deleted' (chủ video tự xoá)
+    resolution: { type: String, enum: ['kept', 'removed', 'deleted', null], default: null },
     resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     resolvedAt: { type: Date, default: null },
   },

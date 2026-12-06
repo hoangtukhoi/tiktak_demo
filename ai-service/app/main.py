@@ -16,12 +16,16 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from . import moderation, stt, translate, tts
+from . import embed, moderation, nsfw, stt, translate, tts
 from .config import get_settings
 from .schemas import (
+    EmbedRequest,
+    EmbedResponse,
     HealthResponse,
     ModerateRequest,
     ModerateResponse,
+    ModerateVideoRequest,
+    ModerateVideoResponse,
     ModerationResult,
     Segment,
     TranscribeRequest,
@@ -77,6 +81,7 @@ async def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
         whisper_loaded=stt.is_loaded(),
+        whisper_multilingual_loaded=stt.is_multilingual_loaded(),
         translator_loaded=translate.is_loaded(),
         tts_engine=settings.tts_engine,
         device=device,
@@ -86,6 +91,8 @@ async def health() -> HealthResponse:
         moderation_model=moderation.model_name(),
         moderation_labels=moderation.labels(),
         moderation_segmenter=moderation.segmenter(),
+        nsfw_loaded=nsfw.is_loaded(),
+        nsfw_error=nsfw.last_error(),
     )
 
 
@@ -94,7 +101,9 @@ async def transcribe_endpoint(payload: TranscribeRequest) -> TranscribeResponse:
     audio_path = await download_audio(payload.audio_url)
     try:
         # Chạy trong luồng phụ: suy luận mất hàng chục giây, không được chặn /health và /moderate
-        language, duration, segments = await run_in_threadpool(stt.transcribe, audio_path, payload.language)
+        language, duration, segments, probability, model_name = await run_in_threadpool(
+            stt.transcribe, audio_path, payload.language
+        )
     except Exception as exc:
         logger.exception("Transcribe thất bại")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -103,10 +112,11 @@ async def transcribe_endpoint(payload: TranscribeRequest) -> TranscribeResponse:
 
     return TranscribeResponse(
         language=language,
+        language_probability=probability,
         duration=duration,
         text=" ".join(s["text"] for s in segments),
         segments=[Segment(**s) for s in segments],
-        model=get_settings().whisper_model,
+        model=model_name,
     )
 
 
@@ -183,6 +193,39 @@ def moderate_comments_endpoint(payload: ModerateRequest) -> ModerateResponse:
     return ModerateResponse(results=[ModerationResult(**r) for r in results], model=moderation.model_name())
 
 
+@app.post("/moderate/video", response_model=ModerateVideoResponse, dependencies=[Depends(verify_internal_key)])
+def moderate_video_endpoint(payload: ModerateVideoRequest) -> ModerateVideoResponse:
+    """Chấm điểm NSFW cho các khung hình của 1 video."""
+    limit = get_settings().nsfw_max_frames
+    if not payload.frames:
+        raise HTTPException(status_code=400, detail="Không có khung hình để kiểm duyệt")
+    if len(payload.frames) > limit:
+        raise HTTPException(status_code=400, detail=f"Tối đa {limit} khung hình mỗi lần")
+    try:
+        images = [base64.b64decode(f, validate=True) for f in payload.frames]
+        scores = nsfw.score_images(images)
+    except ValueError as exc:  # gồm cả lỗi base64 (binascii.Error)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Kiểm duyệt video thất bại")
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return ModerateVideoResponse(scores=scores, model=os.path.basename(nsfw.resolve_model_path()))
+
+
+@app.post("/embed", response_model=EmbedResponse, dependencies=[Depends(verify_internal_key)])
+async def embed_endpoint(payload: EmbedRequest) -> EmbedResponse:
+    if payload.kind not in ("passage", "query"):
+        raise HTTPException(status_code=400, detail="kind phải là passage hoặc query")
+    if not payload.texts:
+        return EmbedResponse(vectors=[], model=get_settings().embedding_model, dim=0)
+    try:
+        vectors = await run_in_threadpool(embed.embed, payload.texts, payload.kind)
+    except Exception as exc:
+        logger.exception("Embed thất bại")
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return EmbedResponse(vectors=vectors, model=get_settings().embedding_model, dim=len(vectors[0]) if vectors else 0)
+
+
 @app.on_event("startup")
 def preload_moderation_model() -> None:
     # Nạp sẵn model kiểm duyệt để bình luận đầu tiên không phải chờ (lỗi thì chỉ ghi log)
@@ -194,7 +237,10 @@ def preload_moderation_model() -> None:
 
 
 def _preload_dubbing_models() -> None:
-    for name, load in (("Whisper", stt.get_model), ("mô hình dịch", translate._load)):
+    # Model NSFW nhẹ và mọi video tải lên đều cần → nạp trước
+    for name, load in (("model kiểm duyệt hình ảnh", nsfw.ensure_loaded), ("Whisper", stt.get_model),
+                       ("Whisper đa ngôn ngữ", stt.get_multilingual_model), ("mô hình dịch", translate._load),
+                       ("model vector tìm kiếm", embed._load)):
         try:
             load()
         except Exception as exc:

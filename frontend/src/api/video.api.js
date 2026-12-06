@@ -60,7 +60,15 @@ export const shareVideo = (id, method = 'other') => api.post(`/videos/${id}/shar
 /** Báo cáo video. reason: một trong REPORT_REASONS (utils/constants.js) */
 export const reportVideo = (id, reason, note) => api.post(`/videos/${id}/report`, { reason, note }).then(d);
 /** q giữ nguyên dấu "#" (vd "#meo") → backend ưu tiên video có đúng hashtag đó */
-export const searchVideos = (q, cursor) => api.get('/videos/search', { params: { q, cursor } }).then(list);
+/**
+ * -> { videos, nextCursor, correctedTo, suggestion }
+ *   correctedTo: 0 kết quả nên server đã tự tìm theo từ sửa lỗi gõ · suggestion: "Có phải bạn muốn tìm …"
+ */
+export const searchVideos = (q, cursor) => api.get('/videos/search', { params: { q, cursor } }).then((r) => ({
+  ...page(r),
+  correctedTo: r.data.pagination?.correctedTo || null,
+  suggestion: r.data.pagination?.suggestion || null,
+}));
 
 // Lịch sử / gợi ý tìm kiếm (tài khoản hoặc khách có mã)
 /** -> { history: string[], queries: string[], hashtags: [{ tag, count }] } */
@@ -110,6 +118,17 @@ export const getUserReposts = (userId, cursor) => api.get(`/users/${userId}/repo
 /** Chỉ chủ tài khoản */
 export const getSavedVideos = (cursor) => api.get('/users/me/saved', { params: { cursor } }).then(page);
 export const getDrafts = (cursor) => api.get('/users/me/drafts', { params: { cursor } }).then(page);
+/** id các video xem được trong một lưới (bỏ bản nháp, video đang xử lý) */
+export const playableIdsOf = (videos) => (videos || []).filter((v) => !v.isDraft && (!v.status || v.status === 'ready')).map((v) => v._id);
+/** Tải trang kế của một lưới video (trang cá nhân / kết quả tìm kiếm). source: { tab, userId, sort, q } */
+export const loadProfilePage = ({ tab, userId, sort, q }, cursor) => ({
+  search: () => searchVideos(q, cursor),
+  videos: () => getUserVideos(userId, { cursor, sort }),
+  reposts: () => getUserReposts(userId, cursor),
+  liked: () => getLikedVideos(userId, cursor),
+  saved: () => getSavedVideos(cursor),
+  drafts: () => getDrafts(cursor),
+}[tab]?.() ?? Promise.resolve({ videos: [], nextCursor: null }));
 
 /**
  * Upload file (multipart) + toàn bộ tuỳ chọn đăng:
@@ -124,7 +143,7 @@ export const uploadVideoFile = (formData, onProgress) =>
     onUploadProgress: (e) => e.total && onProgress?.(Math.round((e.loaded / e.total) * 100)),
   }).then(d);
 
-/** SSE: { status, progress, step } ; EventSource không gửi header nên kèm token qua query */
+/** SSE: { status, stage: 'review' | 'process', progress, step } ; EventSource không gửi header nên kèm token qua query */
 export const getProgressSSE = (jobId, onProgress, onDone, onError) => {
   let es = null;
   let closed = false;
@@ -160,6 +179,9 @@ export const getReplies = (commentId) => api.get(`/comments/${commentId}/replies
 export const createComment = (videoId, text, parentId) =>
   api.post('/comments', { videoId, content: text, parentId }).then((r) => ({ ...normalizeComment(d(r)), _message: r.data.message }));
 export const deleteComment = (id) => api.delete(`/comments/${id}`);
+/** Sửa bình luận của chính mình — server chấm kiểm duyệt lại nội dung mới */
+export const updateComment = (id, text) =>
+  api.patch(`/comments/${id}`, { content: text }).then((r) => ({ ...normalizeComment(d(r)), _message: r.data.message }));
 export const likeComment = (id) => api.post(`/comments/${id}/like`).then(d);
 /** Báo cáo bình luận (mỗi người 1 lần / bình luận) */
 export const reportComment = (id, reason, note) => api.post(`/comments/${id}/report`, { reason, note }).then(d);

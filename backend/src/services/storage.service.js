@@ -12,7 +12,7 @@ const {
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
-const { s3, BUCKETS, publicUrl } = require('../config/cloudStorage');
+const { s3, BUCKETS, publicUrl, bucketBaseUrl, hasOwnPublicUrl } = require('../config/cloudStorage');
 
 const mime = {
   '.mp4': 'video/mp4',
@@ -47,6 +47,7 @@ const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
  * Chỉ mở quyền ĐỌC object; ghi/xoá/liệt kê vẫn cần access key.
  */
 async function makePublicRead(bucket) {
+  if (hasOwnPublicUrl(bucket)) return; // R2: bật "Public Development URL" trên Cloudflare
   const policy = {
     Version: '2012-10-17',
     Statement: [
@@ -161,6 +162,8 @@ async function deleteFile(key, bucket = BUCKETS.VIDEOS) {
  */
 function keyFromUrl(url, bucket) {
   if (!url) return null;
+  const base = `${bucketBaseUrl(bucket)}/`;
+  if (url.startsWith(base)) return url.slice(base.length).split('/').map(decodeURIComponent).join('/');
   const marker = `/${bucket}/`;
   const i = url.indexOf(marker);
   if (i === -1) return null;

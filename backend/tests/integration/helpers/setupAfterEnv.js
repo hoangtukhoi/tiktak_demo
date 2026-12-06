@@ -5,8 +5,8 @@
  */
 jest.mock('../../../src/config/redis', () => require('../../helpers/fakeRedis'));
 jest.mock('../../../src/jobs/queue', () => ({
-  transcodeQueue: { add: jest.fn().mockResolvedValue({ id: 'job1' }), getJobCounts: jest.fn().mockResolvedValue({}) },
-  dubbingQueue: { add: jest.fn().mockResolvedValue({ id: 'job2' }), getJobCounts: jest.fn().mockResolvedValue({}) },
+  transcodeQueue: { add: jest.fn().mockResolvedValue({ id: 'job1' }), getJobCounts: jest.fn().mockResolvedValue({}), getJobs: jest.fn().mockResolvedValue([]) },
+  dubbingQueue: { add: jest.fn().mockResolvedValue({ id: 'job2' }), getJobCounts: jest.fn().mockResolvedValue({}), getJobs: jest.fn().mockResolvedValue([]) },
   setProgress: jest.fn(),
   getProgress: jest.fn().mockResolvedValue(null),
 }));

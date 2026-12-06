@@ -13,6 +13,7 @@ import Avatar from '../common/Avatar';
 import RichText from '../common/RichText';
 import VolumeControl from './VolumeControl';
 import useVideoPlayer from '../../hooks/useVideoPlayer';
+import useCaptions, { isCaptionBusy, langDisplayName } from '../../hooks/useCaptions';
 import useAuth from '../../hooks/useAuth';
 import useVideoStore from '../../store/slices/videoSlice';
 import { likeVideo, notInterested, recordView, saveVideo, shareVideo, toggleRepost } from '../../api/video.api';
@@ -102,10 +103,16 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
   const [dub, setDub] = useState(null);     // AudioTrack đang dùng
   const { user: me, isAdmin, isStaff, requireAuth } = useAuth();
   const isOwn = !!me?._id && me._id === video.author._id;
-  const { isMuted, volume } = useVideoStore();
+  const { isMuted, volume, captionsOn, setCaptionsOn } = useVideoStore();
   const player = useVideoPlayer(video.src, active, { forceMute: !!dub?.audioUrl });
+  // Phụ đề gốc: chỉ tải khi đang xem video này và bật phụ đề (bảng lồng tiếng tự tải khi mở)
+  const origCaption = useCaptions(video._id, active && captionsOn && !dub);
+  const [captionNote, setCaptionNote] = useState(false); // nhắc "không có lời thoại" vài giây rồi ẩn
   const audioRef = useRef(null);
   const tapTimer = useRef(null);
+  // Bản âm thanh đang nghe + phụ đề lúc rời video → gửi kèm lượt xem (thống kê "Người xem nghe bản nào")
+  const viewPrefs = useRef({});
+  viewPrefs.current = { audioLang: dub?.audioUrl ? dub.targetLang : null, captionsOn: !!captionsOn };
 
   useEffect(() => setVideo(initial), [initial]);
 
@@ -137,6 +144,7 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
       recordView(video._id, {
         watchTimeMs: Math.round(ms), durationMs,
         completed: looped || (durationMs > 0 && ms >= durationMs * 0.9), source,
+        ...viewPrefs.current,
       }).catch(() => {});
     };
     const onHide = () => document.visibilityState === 'hidden' && flush();
@@ -220,11 +228,31 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
     } else tapTimer.current = setTimeout(() => { tapTimer.current = null; player.toggle(); }, 240);
   };
 
+  // Chọn bản lồng tiếng → bật phụ đề để thấy bản dịch
+  const selectDub = (track) => { setDub(track); if (track) setCaptionsOn(true); };
+  const toggleCaptions = () => setCaptionsOn(!captionsOn);
+  const captionStatus = origCaption?.status;
+  useEffect(() => {
+    if (!active || !captionsOn || dub || !['none', 'failed', 'error'].includes(captionStatus)) { setCaptionNote(false); return undefined; }
+    setCaptionNote(true);
+    const t = setTimeout(() => setCaptionNote(false), 3000);
+    return () => clearTimeout(t);
+  }, [active, captionsOn, dub, captionStatus, video._id]);
+  // Phụ đề đang hiện: bản dịch (khi lồng tiếng) hoặc lời thoại gốc
+  const subs = !captionsOn ? null
+    : dub?.translatedText ? { text: dub.translatedText, segments: dub.segments }
+      : captionStatus === 'done' && origCaption.segments.length ? { text: origCaption.segments.map((s) => s.text).join(' '), segments: origCaption.segments } : null;
+  const subsNote = captionsOn && !dub && active
+    ? isCaptionBusy(origCaption) ? 'Đang tạo phụ đề…'
+      : captionNote ? (captionStatus === 'none' ? 'Video không có lời thoại' : origCaption?.message || 'Chưa tạo được phụ đề') : null
+    : null;
+  const originalLang = origCaption?.lang && ['done', 'none'].includes(captionStatus) ? langDisplayName(origCaption.lang, origCaption.langName) : null;
+
   const openComments = () => (onCommentsInline ? onCommentsInline() : setSheet('comments'));
   const frac = player.duration ? player.time / player.duration : 0;
   const caption = [video.title, video.description].filter(Boolean).join(' — ');
   // Admin không có mục "Đã lưu" / không theo dõi → ẩn 2 nút đó
-  const actions = { video, onLike: () => like(), onComment: openComments, onSave: isAdmin ? undefined : save, onShare: () => setSheet('share'), onDub: () => setSheet('dub'), onFollow: isAdmin ? undefined : follow, dubLang: dub?.targetLang };
+  const actions = { video, onLike: () => like(), onComment: openComments, onSave: isAdmin ? undefined : save, onShare: () => setSheet('share'), onCaptions: toggleCaptions, captionsOn, onDub: () => setSheet('dub'), onFollow: isAdmin ? undefined : follow, dubLang: dub?.targetLang };
 
   return (
     <article className={`relative flex h-full w-full items-end justify-center gap-4 ${layout === 'feed' ? 'lg:px-6 lg:py-5' : 'lg:py-5'}`} data-id={video._id}>
@@ -254,10 +282,16 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
         {hearts.map((h) => <HeartPop key={h.id} x={h.x} y={h.y} />)}
 
         <AnimatePresence>
-          {dub?.translatedText && (
+          {subs && (
             <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="pointer-events-none absolute inset-x-3 bottom-[168px] z-10">
-              <Subtitles text={dub.translatedText} frac={frac} segments={dub.segments} time={player.time} />
+              <Subtitles text={subs.text} frac={frac} segments={subs.segments} time={player.time} />
             </motion.div>
+          )}
+          {!subs && subsNote && (
+            <motion.p key="note" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+              className="pointer-events-none absolute inset-x-0 bottom-[168px] z-10 text-center">
+              <span className="rounded-full bg-black/55 px-3 py-1 text-xs font-semibold text-white">{subsNote}</span>
+            </motion.p>
           )}
         </AnimatePresence>
 
@@ -283,7 +317,7 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
           )}
           <p className="text-shadow mt-2.5 flex items-center gap-1.5 text-sm">
             <Music2 size={14} className="shrink-0" />
-            <span className="truncate">{dub ? `Lồng tiếng AI · ${dub.targetLang.toUpperCase()}` : `Âm thanh gốc · ${video.author.username}`}</span>
+            <span className="truncate">{dub ? `Lồng tiếng AI · ${dub.targetLang.toUpperCase()}` : `Âm thanh gốc${originalLang ? ` · ${originalLang}` : ''} · ${video.author.username}`}</span>
             {dub && (
               <button onClick={() => setDub(null)} className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-white/20 px-2 py-0.5 text-xs font-semibold hover:bg-white/30" aria-label="Tắt lồng tiếng">
                 Âm gốc <X size={12} />
@@ -305,7 +339,7 @@ function VideoCard({ video: initial, active, near = true, layout = 'feed', onCom
       )}
       <ShareSheet video={video} open={sheet === 'share'} onClose={() => setSheet(null)} onShared={onShared}
         onRepost={canRepost ? repost : undefined} canReport={canReport} reportOpen={reporting} onReportOpen={setReporting} onNotInterested={dislike} />
-      <LanguageSelector video={video} open={sheet === 'dub'} onClose={() => setSheet(null)} current={dub?.targetLang} onSelect={setDub} requireAuth={requireAuth} canRedo={isOwn || isStaff} />
+      <LanguageSelector video={video} open={sheet === 'dub'} onClose={() => setSheet(null)} current={dub?.targetLang} onSelect={selectDub} requireAuth={requireAuth} canRedo={isOwn || isStaff} />
     </article>
   );
 }
@@ -318,7 +352,12 @@ const BADGE = {
 };
 
 /** Ô video dạng lưới (Hồ sơ, Khám phá). Rê chuột để xem trước. */
-export function VideoTile({ video, index = 0, onDelete, onPin, from }) {
+export { playableIdsOf as playableIds } from '../../api/video.api';
+
+/** list: id các video cùng lưới — trang xem video dùng để lướt lên / xuống */
+/** more: { source, cursor } — để trang xem video tự tải tiếp khi lướt tới cuối */
+/** showPin: chỉ lưới video của trang cá nhân mới hiện nhãn "Đã ghim" */
+export function VideoTile({ video, index = 0, onDelete, onPin, from, list, more, showPin = false }) {
   const [hover, setHover] = useState(false);
   const navigate = useNavigate();
   const ready = !video.status || video.status === 'ready';
@@ -327,7 +366,7 @@ export function VideoTile({ video, index = 0, onDelete, onPin, from }) {
   const [Icon, label] = BADGE[badge] || [];
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: Math.min(index, 12) * 0.03, duration: 0.2 }}>
-      <Link to={`/watch/${video._id}`} state={from ? { from } : undefined} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
+      <Link to={`/watch/${video._id}`} state={from || list ? { from, list, more } : undefined} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
         className="group relative block aspect-[3/4] overflow-hidden rounded-md bg-surface-2">
         <VideoPlaceholder video={video} />
         {hover && ready && video.src && !video.src.includes('.m3u8') && (
@@ -335,7 +374,7 @@ export function VideoTile({ video, index = 0, onDelete, onPin, from }) {
         )}
         <div className="absolute inset-x-0 bottom-0 h-1/3 bg-gradient-to-t from-black/60 to-transparent" />
         <span className="tabular absolute bottom-2 left-2.5 inline-flex items-center gap-1 text-xs font-semibold text-white"><Eye size={14} /> {formatCount(video.viewCount)}</span>
-        {!label && ready && video.pinnedAt && (
+        {showPin && !label && ready && video.pinnedAt && (
           <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-brand px-1.5 py-0.5 text-2xs font-semibold text-white">
             <Pin size={11} fill="currentColor" /> Đã ghim
           </span>

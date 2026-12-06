@@ -20,6 +20,10 @@ const publicMatch = (now = new Date()) => ({
   scheduledAt: { $not: { $gt: now } },
   // Tài khoản bị khoá → nội dung ẩn với mọi người cho tới khi mở khoá
   authorBanned: { $ne: true },
+  // Kiểm duyệt tự động giữ lại, chờ admin duyệt
+  moderationHold: { $ne: true },
+  // Bị admin / AI gỡ (giống isLive). Nơi gọi đặt moderationStatus chặt hơn thì ghi đè điều kiện này.
+  moderationStatus: { $ne: 'removed' },
 });
 
 /** Video đang hiển thị (chưa xét visibility) */
@@ -28,6 +32,7 @@ const isLive = (v, now = new Date()) =>
   v.status === 'ready' &&
   !v.isDraft &&
   !v.authorBanned &&
+  !v.moderationHold &&
   v.moderationStatus !== 'removed' &&
   !(v.scheduledAt && new Date(v.scheduledAt) > now);
 

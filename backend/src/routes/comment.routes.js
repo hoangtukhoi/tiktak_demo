@@ -7,6 +7,7 @@ const { commentLimiter, reactionLimiter, reportLimiter } = require('../middlewar
 router.get('/video/:videoId', optionalAuth, commentController.getComments);
 router.get('/:id/replies', optionalAuth, commentController.getReplies);
 router.post('/', authenticate, commentLimiter, commentController.createComment);
+router.patch('/:id', authenticate, commentLimiter, commentController.updateComment);
 router.delete('/:id', authenticate, commentController.deleteComment);
 router.post('/:id/like', authenticate, reactionLimiter, commentController.likeComment);
 // Báo cáo bình luận vi phạm (mỗi người 1 lần / bình luận)

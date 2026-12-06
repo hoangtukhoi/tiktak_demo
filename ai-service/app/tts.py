@@ -41,10 +41,21 @@ def voice_for(lang: str) -> str:
     return VOICES.get(lang, VOICES["en"])
 
 
-async def _synth_one(text: str, voice: str, out_path: str) -> None:
+async def _synth_one(text: str, voice: str, out_path: str, attempts: int = 3) -> None:
+    """Đọc 1 đoạn. Dịch vụ edge-tts thỉnh thoảng đóng kết nối trước khi gửi audio
+    (ConnectionClosedBeforeAudio — hay gặp khi gọi từ IP máy chủ cloud) → thử lại vài lần."""
     import edge_tts
 
-    await edge_tts.Communicate(text, voice).save(out_path)
+    for attempt in range(1, attempts + 1):
+        try:
+            await edge_tts.Communicate(text, voice).save(out_path)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                return
+            raise RuntimeError("edge-tts trả về file rỗng")
+        except Exception:
+            if attempt == attempts:
+                raise
+            await asyncio.sleep(1.5 * attempt)
 
 
 async def _synth_all(jobs: List[tuple], voice: str, concurrency: int, errors: List[str]) -> None:

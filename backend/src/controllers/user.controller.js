@@ -160,6 +160,8 @@ exports.updateProfile = async (req, res) => {
 
   try {
     const user = await User.findByIdAndUpdate(req.user._id, { $set: updates }, { new: true, runValidators: true });
+    // Đổi username → video của người này tìm theo tên mới
+    if (updates.username) require('../services/searchIndex.service').markStale({ userId: req.user._id }).catch(() => {});
     return success(res, user, 200, 'Đã cập nhật hồ sơ');
   } catch (err) {
     // Hai người đổi cùng username một lúc → unique index báo trùng
@@ -617,6 +619,13 @@ exports.searchUsers = async (req, res) => {
       .collation({ locale: 'en', strength: 2 })
       .limit(10)
       .lean();
+
+    // Đã đăng nhập → kèm isFollowing để nút "Theo dõi" hiện đúng trạng thái
+    if (req.user && users.length) {
+      const rows = await Follow.find({ followerId: req.user._id, followingId: { $in: users.map((u) => u._id) } }).select('followingId').lean();
+      const iFollow = new Set(rows.map((r) => String(r.followingId)));
+      users.forEach((u) => { u.isFollowing = iFollow.has(String(u._id)); });
+    }
 
     return success(res, users);
   } catch (err) {

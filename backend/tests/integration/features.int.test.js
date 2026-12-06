@@ -176,11 +176,11 @@ describe('Lưu video (bookmark)', () => {
     expect(feed2.body.data[0]).toMatchObject({ isSaved: false, isLiked: false });
   });
 
-  test('admin xoá hẳn video → xoá luôn bản ghi đã lưu', async () => {
+  test('admin không xoá được video người khác qua API của chủ video (phải dùng gỡ video) → bản ghi đã lưu còn nguyên', async () => {
     const admin = await createUser({ role: 'admin' });
     await save(fan.auth, video._id);
-    await request(app).delete(`/api/videos/${video._id}`).set(admin.auth);
-    expect(await SavedVideo.countDocuments()).toBe(0);
+    expect((await request(app).delete(`/api/videos/${video._id}`).set(admin.auth)).status).toBe(404);
+    expect(await SavedVideo.countDocuments()).toBe(1);
   });
 });
 

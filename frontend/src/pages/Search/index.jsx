@@ -1,17 +1,44 @@
-import { useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
-import { Clock, Hash, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Clock, Hash, SpellCheck, X } from 'lucide-react';
 import Avatar from '../../components/common/Avatar';
 import FollowButton from '../../components/common/FollowButton';
 import SearchField from '../../components/search/SearchField';
-import { VideoTile } from '../../components/video/VideoCard';
+import { VideoTile, playableIds } from '../../components/video/VideoCard';
 import { clearSearchHistory, getForYouFeed, getSearchDiscover, searchVideos } from '../../api/video.api';
 import { searchUsers } from '../../api/auth.api';
 import { formatCount } from '../../utils/format';
+import useInfiniteScroll from '../../hooks/useInfiniteScroll';
 
-const Grid = ({ videos }) => videos === null
-  ? <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">{Array.from({ length: 8 }, (_, i) => <span key={i} className="skeleton aspect-[3/4] rounded-md" />)}</div>
-  : <div className="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 lg:grid-cols-4">{videos.map((v, i) => <VideoTile key={v._id} video={v} index={i} from="search" />)}</div>;
+/** more: { source, cursor } — mở video rồi lướt tới cuối thì tải tiếp kết quả */
+function Grid({ videos, more }) {
+  if (videos === null) return <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">{Array.from({ length: 8 }, (_, i) => <span key={i} className="skeleton aspect-[3/4] rounded-md" />)}</div>;
+  const ids = playableIds(videos);
+  return <div className="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 lg:grid-cols-4">{videos.map((v, i) => <VideoTile key={v._id} video={v} index={i} from="search" list={ids} more={more} />)}</div>;
+}
+
+/** Server đã sửa lỗi gõ (0 kết quả) hoặc gợi ý từ đúng hơn */
+function Correction({ q, correctedTo, suggestion }) {
+  const navigate = useNavigate();
+  const go = (term) => navigate(`/search?q=${encodeURIComponent(term)}`);
+  if (correctedTo) {
+    return (
+      <p className="mb-4 flex flex-wrap items-center gap-x-1.5 text-sm text-fg-muted">
+        <SpellCheck size={16} className="text-brand-text" /> Đang hiện kết quả cho <b className="text-fg">{correctedTo}</b>
+        <span>· Không có video nào cho “{q}”</span>
+      </p>
+    );
+  }
+  if (suggestion) {
+    return (
+      <p className="mb-4 flex flex-wrap items-center gap-x-1.5 text-sm text-fg-muted">
+        <SpellCheck size={16} className="text-brand-text" /> Có phải bạn muốn tìm
+        <button onClick={() => go(suggestion)} className="font-semibold text-brand-text hover:underline">{suggestion}</button>?
+      </p>
+    );
+  }
+  return null;
+}
 
 function UserRow({ u }) {
   return (
@@ -70,13 +97,15 @@ export default function Search() {
   const q = params.get('q') || '';
   const [tab, setTab] = useState('top');
   const [videos, setVideos] = useState(null);
+  const [res, setRes] = useState({ next: null, correctedTo: null, suggestion: null });
+  const [loadingMore, setLoadingMore] = useState(false);
   const [users, setUsers] = useState(null);
   const [discover, setDiscover] = useState(null);
 
   useEffect(() => { setTab('top'); }, [q]);
   useEffect(() => {
     let alive = true;
-    setVideos(null); setUsers(null);
+    setVideos(null); setUsers(null); setRes({ next: null, correctedTo: null, suggestion: null });
     if (!q) {
       // Khám phá: lịch sử + hashtag hợp sở thích / xu hướng, lưới video lấy từ feed "Dành cho bạn"
       getSearchDiscover().then((r) => alive && setDiscover(r)).catch(() => alive && setDiscover(null));
@@ -84,10 +113,27 @@ export default function Search() {
       return () => { alive = false; };
     }
     // Video: giữ "#" để backend ưu tiên đúng hashtag; người dùng: bỏ #/@
-    searchVideos(q).then((v) => alive && setVideos(v)).catch(() => alive && setVideos([]));
+    searchVideos(q).then((r) => {
+      if (!alive) return;
+      setVideos(r.videos);
+      setRes({ next: r.nextCursor, correctedTo: r.correctedTo, suggestion: r.suggestion });
+    }).catch(() => alive && setVideos([]));
     searchUsers(q.replace(/^[#@]/, '')).then((u) => alive && setUsers(u)).catch(() => alive && setUsers([]));
     return () => { alive = false; };
   }, [q]);
+
+  // Cuộn gần cuối → tải thêm kết quả
+  const more = useCallback(async () => {
+    if (!q || loadingMore || res.next == null) return;
+    setLoadingMore(true);
+    try {
+      const r = await searchVideos(q, res.next);
+      setVideos((vs) => [...(vs || []), ...r.videos.filter((v) => !(vs || []).some((x) => x._id === v._id))]);
+      setRes((s) => ({ ...s, next: r.nextCursor }));
+    } catch { setRes((s) => ({ ...s, next: null })); }
+    setLoadingMore(false);
+  }, [q, loadingMore, res.next]);
+  const sentinel = useInfiniteScroll(more, q && res.next != null && !loadingMore && tab !== 'users');
 
   const removeHistory = (h) => {
     setDiscover((d) => d && { ...d, history: d.history.filter((x) => x !== h) });
@@ -130,7 +176,13 @@ export default function Search() {
             {tab !== 'users' && (
               <section>
                 {tab === 'top' && videos?.length > 0 && <h2 className="mb-3 text-md font-bold">Video</h2>}
-                <Grid videos={videos} />
+                <Correction q={q} correctedTo={res.correctedTo} suggestion={res.suggestion} />
+                <Grid videos={videos} more={{ source: { tab: 'search', q }, cursor: res.next }} />
+                {res.next != null && (
+                  <div ref={sentinel} className="mt-6 flex justify-center py-2">
+                    {loadingMore && <span className="h-6 w-6 animate-spin rounded-full border-2 border-line border-t-fg-muted" aria-label="Đang tải" />}
+                  </div>
+                )}
               </section>
             )}
             {videos?.length === 0 && users?.length === 0 && (

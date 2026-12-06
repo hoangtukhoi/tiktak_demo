@@ -7,11 +7,14 @@ const useVideoStore = create(persist(
     isMuted: true,
     volume: 0.8,
     currentVideoId: null,
+    // Phụ đề: bật 1 lần thì các video sau cũng hiện (như TikTok)
+    captionsOn: false,
     toggleMute: () => set((s) => ({ isMuted: !s.isMuted })),
     setVolume: (v) => set({ volume: v }),
     setCurrentVideoId: (id) => set({ currentVideoId: id }),
+    setCaptionsOn: (on) => set({ captionsOn: on }),
   }),
-  { name: 'video-prefs', partialize: (s) => ({ isMuted: s.isMuted, volume: s.volume }) }
+  { name: 'video-prefs', partialize: (s) => ({ isMuted: s.isMuted, volume: s.volume, captionsOn: s.captionsOn }) }
 ));
 
 export default useVideoStore;

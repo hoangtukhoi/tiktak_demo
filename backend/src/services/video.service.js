@@ -5,7 +5,6 @@ const Follow = require('../models/Follow');
 const Report = require('../models/Report');
 const User = require('../models/User');
 const Comment = require('../models/Comment');
-const AudioTrack = require('../models/AudioTrack');
 const ViewEvent = require('../models/ViewEvent');
 const ShareEvent = require('../models/ShareEvent');
 const SavedVideo = require('../models/SavedVideo');
@@ -309,47 +308,32 @@ exports.notifyVideoMentions = async (video, mentions = video.mentions) => {
 };
 
 /**
- * Delete a video.
- * - Regular owners get a soft-delete (status → "failed").
- * - Admins / moderators get a hard delete.
+ * Chủ video xoá video của mình (xoá mềm: status → 'deleted'), kể cả khi chủ video là admin / kiểm duyệt viên.
+ * Staff muốn gỡ video của người khác thì dùng DELETE /admin/videos/:id (gỡ, có ghi nhật ký).
+ * Người khác gọi → 404.
+ *
+ * Các báo cáo đang mở của video (và của bình luận trong video) được đóng với resolution 'deleted'
+ * để không còn nằm trong hàng chờ kiểm duyệt.
  *
  * @param {string} id
  * @param {string} userId  — the requesting user's id
- * @param {'user'|'admin'|'moderator'} role
  * @returns {Promise<void>}
  */
-exports.deleteVideo = async (id, userId, role = 'user') => {
-  const isAdmin = role === 'admin' || role === 'moderator';
-
-  if (isAdmin) {
-    // Admins can delete any video permanently (kèm dữ liệu liên quan)
-    const video = await Video.findByIdAndDelete(id);
-    if (!video) httpError('Video not found', 404);
-    const comments = await Comment.find({ videoId: video._id }).select('_id').lean();
-    await Promise.all([
-      Like.deleteMany({ targetType: 'video', targetId: video._id }),
-      Like.deleteMany({ targetType: 'comment', targetId: { $in: comments.map((c) => c._id) } }),
-      Comment.deleteMany({ videoId: video._id }),
-      AudioTrack.deleteMany({ videoId: video._id }),
-      Report.deleteMany({ videoId: video._id }),
-      SavedVideo.deleteMany({ videoId: video._id }),
-      Repost.deleteMany({ videoId: video._id }),
-    ]);
-    if (video.status === 'ready') {
-      await User.updateOne({ _id: video.userId, videoCount: { $gt: 0 } }, { $inc: { videoCount: -1 } });
-    }
-  } else {
-    // Owners soft-delete: đánh dấu 'deleted' (không dùng 'failed' để
-    // phân biệt với video xử lý lỗi)
-    const video = await Video.findOneAndUpdate(
-      { _id: id, userId, status: { $ne: 'deleted' } },
-      { status: 'deleted', pinnedAt: null }
-    );
-    if (!video) httpError('Video not found or you are not the owner', 404);
-    if (video.status === 'ready') {
-      await User.updateOne({ _id: userId, videoCount: { $gt: 0 } }, { $inc: { videoCount: -1 } });
-    }
+exports.deleteVideo = async (id, userId) => {
+  const video = await Video.findOneAndUpdate(
+    { _id: id, userId, status: { $ne: 'deleted' } },
+    { status: 'deleted', pinnedAt: null, reportCount: 0 }
+  );
+  if (!video) httpError('Video not found or you are not the owner', 404);
+  if (video.status === 'ready') {
+    await User.updateOne({ _id: userId, videoCount: { $gt: 0 } }, { $inc: { videoCount: -1 } });
   }
+  const ContentReport = require('../models/ContentReport'); // nạp muộn: unit test mock model Report
+  const closed = { status: 'resolved', resolution: 'deleted', resolvedAt: new Date() };
+  await Promise.all([
+    Report.updateMany({ videoId: video._id, status: { $ne: 'resolved' } }, { $set: closed }),
+    ContentReport.updateMany({ targetType: 'comment', videoId: video._id, status: { $ne: 'resolved' } }, { $set: closed }),
+  ]);
 };
 
 /**
@@ -366,11 +350,12 @@ exports.getUserVideos = async (targetUserId, cursor, limit = 12, currentUserId, 
   const isOwner = String(currentUserId) === String(targetUserId);
   const isStaff = role === 'admin' || role === 'moderator';
 
-  // Chủ kênh: mọi video đã xử lý (kể cả đang xử lý, riêng tư, hẹn giờ) trừ bản nháp (có tab riêng).
+  // Chủ kênh: mọi video đã xử lý (kể cả đang xử lý, riêng tư, hẹn giờ) trừ bản nháp (có tab riêng)
+  // và video đã bị gỡ (chủ kênh xem lý do trong thông báo; quản trị xem ở trang quản trị).
   // Người khác: video công khai + video "bạn bè" nếu là bạn bè của chủ kênh.
   let query;
   if (isOwner || isStaff) {
-    query = { userId: targetUserId, status: isOwner ? { $in: ['ready', 'processing'] } : 'ready', isDraft: { $ne: true } };
+    query = { userId: targetUserId, status: isOwner ? { $in: ['ready', 'processing'] } : 'ready', isDraft: { $ne: true }, moderationStatus: { $ne: 'removed' } };
   } else {
     const { isPrivate, ...live } = access.publicMatch();
     const friend = currentUserId && (await access.areFriends(currentUserId, targetUserId));
@@ -422,6 +407,34 @@ exports.publishDueVideos = async (now = new Date()) => {
     }
   }
   return due.length;
+};
+
+/**
+ * Admin vừa duyệt video bị kiểm duyệt tự động giữ lại → chạy nốt các bước đã hoãn:
+ * nén (video bị chặn chưa được nén), báo người được tag, lồng tiếng tự động.
+ */
+exports.resumeHeldVideo = async (id) => {
+  const video = await Video.findById(id).lean();
+  if (!video || video.status !== 'ready') return;
+  if (video.originalUrl && video.hlsUrl === video.originalUrl) {
+    const storageService = require('./storage.service');
+    const sourceKey = storageService.keyFromUrl(video.originalUrl, storageService.BUCKETS.VIDEOS);
+    if (sourceKey) {
+      await require('../jobs/queue').transcodeQueue.add('transcode', {
+        videoId: String(video._id),
+        sourceKey,
+        sourceBucket: storageService.BUCKETS.VIDEOS,
+      });
+    }
+  }
+  // Video hẹn giờ chưa được publishDueVideos xử lý thì để nó báo, tránh báo 2 lần
+  if (!video.scheduledAt || video.scheduledNotifiedAt) await exports.notifyVideoMentions(video);
+  // video đã được gỡ moderationHold (admin.controller) trước khi gọi hàm này
+  if (video.autoCaption || video.dubLangs?.length) {
+    await require('./captions.service').queueCaptions(video)
+      .catch((err) => console.error('[resumeHeldVideo] queue captions:', err.message));
+  }
+  if (video.dubLangs?.length && !video.isDraft) await require('./autoDubbing.service').queueAutoDubbing(video);
 };
 
 const MAX_PINNED = 3;
@@ -782,12 +795,12 @@ const MAX_WATCH_MS = 60 * 60 * 1000; // chặn giá trị vô lý (tab mở cả
 /** 404 nếu người này không xem được video (dùng cho đếm lượt xem / chia sẻ) */
 async function assertViewable(videoId, viewerId, role) {
   const v = await Video.findById(videoId)
-    .select('userId status visibility isPrivate isDraft scheduledAt moderationStatus authorBanned')
+    .select('userId status visibility isPrivate isDraft scheduledAt moderationStatus moderationHold authorBanned')
     .lean();
   if (!v || v.status !== 'ready' || !(await access.canView(v, viewerId, role))) httpError('Video not found', 404);
 }
 
-exports.recordView = async (videoId, { watchTimeMs = 0, durationMs = 0, completed = false, source = 'other', viewerId = null, guestId = null, role } = {}) => {
+exports.recordView = async (videoId, { watchTimeMs = 0, durationMs = 0, completed = false, source = 'other', audioLang = null, captionsOn = false, viewerId = null, guestId = null, role } = {}) => {
   // Chỉ đếm lượt xem cho video người này thật sự xem được (không đếm bản nháp, video riêng tư, đã gỡ...)
   await assertViewable(videoId, viewerId, role);
   const video = await Video.findOneAndUpdate(
@@ -815,6 +828,9 @@ exports.recordView = async (videoId, { watchTimeMs = 0, durationMs = 0, complete
     watchedRatio: ratio,
     completed: isComplete,
     source: VIEW_SOURCES.includes(source) ? source : 'other',
+    // Mã ngôn ngữ bản lồng tiếng (VD 'en'); null / không hợp lệ = âm thanh gốc
+    audioLang: typeof audioLang === 'string' && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(audioLang) ? audioLang : null,
+    captionsOn: captionsOn === true,
   });
 
   // Feed "Dành cho bạn": thống kê chất lượng video + hồ sơ sở thích người xem
@@ -1012,7 +1028,7 @@ const { isPublicVideo } = access;
  */
 exports.toggleRepost = async (videoId, user) => {
   if (!mongoose.Types.ObjectId.isValid(videoId)) httpError('Invalid video id', 400);
-  const video = await Video.findById(videoId).select('userId status isPrivate visibility isDraft scheduledAt moderationStatus thumbnailUrl title').lean();
+  const video = await Video.findById(videoId).select('userId status isPrivate visibility isDraft scheduledAt moderationStatus moderationHold thumbnailUrl title').lean();
   if (!isPublicVideo(video)) httpError('Video not found', 404);
   if (String(video.userId) === String(user._id)) httpError('Không thể đăng lại video của chính mình', 400);
   if (await privacyService.isBlockedBetween(user._id, video.userId)) httpError('Video not found', 404);

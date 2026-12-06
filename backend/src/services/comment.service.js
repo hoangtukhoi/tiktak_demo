@@ -38,7 +38,8 @@ async function notifyPublished(comment, ctx = {}) {
   const parent =
     ctx.parentComment !== undefined
       ? ctx.parentComment
-      : comment.parentId && (await Comment.findById(comment.parentId).select('userId').lean());
+      : (comment.replyToId || comment.parentId)
+        && (await Comment.findById(comment.replyToId || comment.parentId).select('userId').lean());
 
   const actorId = String(comment.userId);
   const base = {

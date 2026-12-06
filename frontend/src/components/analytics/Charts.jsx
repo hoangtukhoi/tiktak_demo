@@ -68,9 +68,13 @@ export const fmtPct = (p) => (p === null || p === undefined ? '—' : `${p.toLoc
 
 // ── Thẻ chỉ số (KPI) ────────────────────────────────────────────────────────
 
-/** metric = { value, previous, change } từ API; `invert` khi giảm là tốt */
-export function StatTile({ label, metric, format = fmtNumber, hint, invert = false }) {
-  const change = metric?.change;
+/**
+ * metric = { value, previous, change, delta } từ API; `invert` khi giảm là tốt.
+ * compareLabel: chữ sau mức thay đổi ("so với kỳ trước" | "so với hôm qua").
+ * points: chỉ số là tỉ lệ % → hiện chênh lệch theo điểm % ("−2 điểm") thay vì % thay đổi.
+ */
+export function StatTile({ label, metric, format = fmtNumber, hint, invert = false, compareLabel = 'so với kỳ trước', points = false }) {
+  const change = points ? metric?.delta : metric?.change;
   const up = change > 0;
   const flat = change === 0;
   const good = flat ? null : invert ? !up : up;
@@ -81,7 +85,7 @@ export function StatTile({ label, metric, format = fmtNumber, hint, invert = fal
       <p className="label text-balance">{label}</p>
       <p className="mt-3 tabular text-3xl font-bold tracking-tighter sm:text-4xl">{metric ? format(metric.value) : <span className="skeleton inline-block h-9 w-24 rounded-lg" />}</p>
       <div className="mt-2 flex min-h-[20px] items-center gap-1.5 text-xs">
-        {metric && change === null && metric.value > 0 && <span className="font-semibold text-fg-muted">Mới trong kỳ này</span>}
+        {metric && change === null && metric.value > 0 && !points && <span className="font-semibold text-fg-muted">{compareLabel === 'so với hôm qua' ? 'Hôm qua chưa có' : 'Mới trong kỳ này'}</span>}
         {metric && change !== null && change !== undefined && (
           <>
             <span
@@ -89,9 +93,11 @@ export function StatTile({ label, metric, format = fmtNumber, hint, invert = fal
               style={{ background: good === null ? 'rgb(var(--surface-3))' : good ? 'rgb(var(--success) / .14)' : 'rgb(var(--danger) / .14)', color: COLORS.text }}
             >
               <Icon size={13} style={{ color: good === null ? COLORS.textDim : good ? 'rgb(var(--success))' : 'rgb(var(--danger))' }} />
-              {flat ? '0%' : `${up ? '+' : ''}${change.toLocaleString('vi-VN')}%`}
+              {points
+                ? `${up ? '+' : flat ? '' : '−'}${Math.abs(change).toLocaleString('vi-VN', { maximumFractionDigits: 1 })} điểm`
+                : flat ? '0%' : `${up ? '+' : ''}${change.toLocaleString('vi-VN')}%`}
             </span>
-            <span className="text-fg-subtle">so với kỳ trước</span>
+            <span className="text-fg-subtle">{compareLabel}</span>
           </>
         )}
       </div>
@@ -104,7 +110,7 @@ export function StatTile({ label, metric, format = fmtNumber, hint, invert = fal
 
 /**
  * data: [{ date: '2026-11-01', ...values }]
- * series: [{ key, label, color? }]
+ * series: [{ key, label, color?, dashed? }] — dashed: nét đứt, không tô vùng (VD kỳ trước)
  */
 export function LineChart({ data, series, height = 240, yFormat = fmtNumber, xFormat = shortDate, tooltipTitle = longDate, area = true, ySuffix = '', yMax }) {
   const [ref, width] = useWidth();
@@ -156,7 +162,9 @@ export function LineChart({ data, series, height = 240, yFormat = fmtNumber, xFo
         <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1">
           {series.map((s, i) => (
             <span key={s.key} className="inline-flex items-center gap-2 text-xs font-semibold text-fg-muted">
-              <span className="h-[3px] w-4 rounded-full" style={{ background: colorOf(s, i) }} />
+              {s.dashed
+                ? <span className="w-4 border-t-2 border-dashed" style={{ borderColor: colorOf(s, i) }} />
+                : <span className="h-[3px] w-4 rounded-full" style={{ background: colorOf(s, i) }} />}
               {s.label}
             </span>
           ))}
@@ -198,10 +206,10 @@ export function LineChart({ data, series, height = 240, yFormat = fmtNumber, xFo
             const allPresent = valid.length === pts.length;
             return (
               <g key={s.key}>
-                {area && allPresent && line && <path d={`${line}L${x(last)},${y(0)}L${x(0)},${y(0)}Z`} fill={`url(#${gid}-${si})`} />}
-                {line && <path d={line} fill="none" stroke={colorOf(s, si)} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />}
+                {area && !s.dashed && allPresent && line && <path d={`${line}L${x(last)},${y(0)}L${x(0)},${y(0)}Z`} fill={`url(#${gid}-${si})`} />}
+                {line && <path d={line} fill="none" stroke={colorOf(s, si)} strokeWidth={s.dashed ? 1.5 : 2} strokeDasharray={s.dashed ? '5 5' : undefined} strokeLinejoin="round" strokeLinecap="round" />}
                 {/* điểm cuối */}
-                {end && <circle cx={end[0]} cy={end[1]} r="4" fill={colorOf(s, si)} stroke={COLORS.surface} strokeWidth="2" />}
+                {end && !s.dashed && <circle cx={end[0]} cy={end[1]} r="4" fill={colorOf(s, si)} stroke={COLORS.surface} strokeWidth="2" />}
               </g>
             );
           })}

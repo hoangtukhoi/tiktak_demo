@@ -4,7 +4,12 @@ const commentSchema = new mongoose.Schema(
   {
     videoId: { type: mongoose.Schema.Types.ObjectId, ref: 'Video', required: true },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    // Bình luận gốc của luồng (chỉ 2 tầng: trả lời một câu trả lời vẫn nằm dưới bình luận gốc)
     parentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Comment', default: null },
+    // Câu trả lời này trả lời trực tiếp bình luận nào (bình luận gốc hoặc một câu trả lời khác) → gửi thông báo đúng người
+    replyToId: { type: mongoose.Schema.Types.ObjectId, ref: 'Comment', default: null },
+    // Lần cuối người viết sửa nội dung (null = chưa sửa)
+    editedAt: { type: Date, default: null },
     content: { type: String, required: true, trim: true, maxlength: 500 },
     likeCount: { type: Number, default: 0 },
     replyCount: { type: Number, default: 0 },

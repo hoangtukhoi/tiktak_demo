@@ -19,6 +19,7 @@ class TranscribeRequest(BaseModel):
 
 class TranscribeResponse(BaseModel):
     language: Optional[str] = None
+    language_probability: float = 1.0  # độ tin cậy khi tự nhận diện ngôn ngữ (1 = người gọi chỉ định sẵn)
     duration: float = 0.0
     text: str = ""
     segments: List[Segment] = Field(default_factory=list)
@@ -54,9 +55,21 @@ class TTSResponse(BaseModel):
     voice: Optional[str] = None
 
 
+class EmbedRequest(BaseModel):
+    texts: List[str] = Field(..., max_length=64)
+    kind: str = "passage"  # passage (văn bản video) | query (từ khoá tìm kiếm)
+
+
+class EmbedResponse(BaseModel):
+    vectors: List[List[float]]
+    model: str
+    dim: int
+
+
 class HealthResponse(BaseModel):
     status: str
     whisper_loaded: bool
+    whisper_multilingual_loaded: Optional[bool] = None  # None = không dùng model đa ngôn ngữ
     translator_loaded: bool
     tts_engine: str
     device: str
@@ -66,6 +79,8 @@ class HealthResponse(BaseModel):
     moderation_model: str = ""  # đường dẫn / tên repo model đang dùng
     moderation_labels: list[str] = Field(default_factory=list)  # nhãn của model (sau khi nạp)
     moderation_segmenter: str = "none"  # bộ tách từ trước khi chấm (pyvi với model PhoBERT train bằng notebook)
+    nsfw_loaded: bool = False  # model kiểm duyệt hình ảnh video
+    nsfw_error: Optional[str] = None
 
 
 class ModerateRequest(BaseModel):
@@ -80,4 +95,13 @@ class ModerationResult(BaseModel):
 
 class ModerateResponse(BaseModel):
     results: list[ModerationResult] = Field(default_factory=list)
+    model: str = ""
+
+
+class ModerateVideoRequest(BaseModel):
+    frames: list[str] = Field(default_factory=list)  # ảnh JPEG/PNG/WebP mã hoá base64
+
+
+class ModerateVideoResponse(BaseModel):
+    scores: list[float] = Field(default_factory=list)  # xác suất NSFW (0–1), cùng thứ tự với frames
     model: str = ""

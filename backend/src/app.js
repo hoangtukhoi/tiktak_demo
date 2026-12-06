@@ -12,6 +12,9 @@ const { apiLimiter } = require('./middlewares/rateLimit.middleware');
 require('./config/passport');
 
 const app = express();
+// Chạy sau reverse proxy (Caddy/Nginx): đặt TRUST_PROXY=1 để req.ip là IP thật của người dùng,
+// nếu không mọi request đều mang IP 127.0.0.1 và giới hạn tần suất bị tính chung cho tất cả.
+if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY);
 app.use(helmet({ contentSecurityPolicy: false }));
 // Chỉ cho phép frontend đã khai báo (FRONTEND_URL, có thể nhiều URL cách nhau dấu phẩy).
 // Khi dev, cho phép thêm mọi localhost/127.0.0.1.

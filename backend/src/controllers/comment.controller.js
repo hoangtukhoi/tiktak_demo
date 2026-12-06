@@ -31,7 +31,7 @@ const visibleTo = (user) =>
  */
 async function canReadVideoComments(videoId, user) {
   const video = await Video.findById(videoId)
-    .select('userId status visibility isPrivate isDraft scheduledAt moderationStatus authorBanned')
+    .select('userId status visibility isPrivate isDraft scheduledAt moderationStatus moderationHold authorBanned')
     .lean();
   return videoAccess.canView(video, user?._id, user?.role);
 }
@@ -220,6 +220,8 @@ exports.createComment = async (req, res) => {
         return error(res, 'Parent comment belongs to another video', 400);
       }
     }
+    // Trả lời một câu trả lời → vẫn xếp dưới bình luận gốc, nhưng nhớ đang trả lời ai (thông báo cho người đó)
+    const rootId = parentComment ? parentComment.parentId || parentComment._id : null;
 
     // Kiểm duyệt tự động + tìm người được tag (chạy song song)
     const [verdict, mentions] = await Promise.all([
@@ -231,7 +233,8 @@ exports.createComment = async (req, res) => {
       videoId,
       userId: req.user._id,
       content,
-      parentId: parentId || null,
+      parentId: rootId,
+      replyToId: parentComment ? parentComment._id : null,
       mentions,
       moderationStatus: verdict.status,
       moderation: { score: verdict.score, label: verdict.label, source: verdict.source },
@@ -306,6 +309,73 @@ exports.deleteComment = async (req, res) => {
   } catch (err) {
     console.error('[deleteComment]', err);
     return error(res, 'Failed to delete comment', 500);
+  }
+};
+
+/**
+ * PATCH /comments/:id   Body: { content }
+ * Chỉ người viết sửa được. Nội dung mới được kiểm duyệt lại như lúc đăng:
+ *  - đang công khai mà nội dung mới bị chặn → ẩn / chờ duyệt (trừ bộ đếm)
+ *  - đang chờ duyệt / bị model ẩn mà nội dung mới sạch → hiện lại (cộng bộ đếm)
+ * Bình luận đã bị người kiểm duyệt ẩn thì không sửa được (tránh lách quyết định của người duyệt).
+ * Không gửi lại thông báo cho người được tag.
+ */
+exports.updateComment = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return error(res, 'Invalid comment id', 400);
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!content) return error(res, 'Nội dung không được để trống', 400);
+    if (content.length > MAX_COMMENT_LENGTH) return error(res, `Bình luận tối đa ${MAX_COMMENT_LENGTH} ký tự`, 400);
+
+    const before = await Comment.findOne({ _id: id, isDeleted: false }).lean();
+    if (!before) return error(res, 'Comment not found', 404);
+    if (String(before.userId) !== String(req.user._id)) return error(res, 'Bạn chỉ sửa được bình luận của mình', 403);
+    if (before.moderationStatus === 'rejected' && before.moderation?.reviewedBy) {
+      return error(res, 'Bình luận đã bị người kiểm duyệt ẩn nên không sửa được', 409);
+    }
+    if (content === before.content) {
+      const same = await Comment.findById(id).populate('userId', AUTHOR_FIELDS);
+      return success(res, same, 200, 'Không có thay đổi');
+    }
+
+    const [verdict, mentions] = await Promise.all([
+      moderationService.moderate(content),
+      resolveMentions(content, { excludeIds: [req.user._id] }),
+    ]);
+    const { status } = verdict;
+
+    // Cập nhật có điều kiện: tránh đổi bộ đếm 2 lần khi admin duyệt đúng lúc này
+    const updated = await Comment.findOneAndUpdate(
+      { _id: id, isDeleted: false, moderationStatus: before.moderationStatus },
+      {
+        $set: {
+          content,
+          mentions,
+          editedAt: new Date(),
+          moderationStatus: status,
+          moderation: { score: verdict.score, label: verdict.label, source: verdict.source, reviewedBy: null, reviewedAt: null },
+        },
+      },
+      { new: true }
+    );
+    if (!updated) return error(res, 'Bình luận vừa được thay đổi, tải lại rồi thử lại', 409);
+
+    const wasPublic = commentService.isPublicStatus(before.moderationStatus);
+    const nowPublic = commentService.isPublicStatus(status);
+    if (wasPublic && !nowPublic) await commentService.applyCounters(updated, -1);
+    else if (!wasPublic && nowPublic) await commentService.applyCounters(updated, +1);
+
+    await updated.populate('userId', AUTHOR_FIELDS);
+    const message = {
+      approved: 'Đã sửa bình luận',
+      pending: 'Bình luận đã sửa đang chờ kiểm duyệt',
+      rejected: 'Bình luận đã sửa bị ẩn vì có thể vi phạm tiêu chuẩn cộng đồng',
+    }[status];
+    return success(res, updated, 200, message);
+  } catch (err) {
+    console.error('[updateComment]', err);
+    return error(res, 'Failed to update comment', 500);
   }
 };
 

@@ -18,7 +18,7 @@ const notificationSchema = new mongoose.Schema(
       commentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Comment' },
       message: String,
       // Ngữ cảnh: 'comment' | 'reply' | 'video' (dùng để hiển thị câu thông báo phù hợp)
-      // Với type 'moderation': video_removed | video_restored | comment_hidden | comment_restored
+      // Với type 'moderation': video_removed | video_restored | video_pending | video_approved | comment_hidden | comment_restored
       context: String,
       // Lý do do người kiểm duyệt ghi (type 'moderation')
       reason: String,

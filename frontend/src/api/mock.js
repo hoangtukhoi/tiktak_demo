@@ -46,6 +46,18 @@ const comments = videos.flatMap((v, i) => [
 ].map(([u, content], j) => ({ _id: `c${i}_${j}`, videoId: v._id, userId: users.find((x) => x.username === u)._id, parentId: null, content, likeCount: 30 - j * 9, replyCount: 0, createdAt: ago(j + 1) })));
 
 const tracks = [];
+const captionsAt = {}; // videoId -> lúc yêu cầu tạo phụ đề gốc
+const mockCaption = (id) => {
+  if (!captionsAt[id]) return { status: 'missing', lang: null, segments: [] };
+  if (Date.now() - captionsAt[id] < 2000) return { status: 'processing', lang: null, segments: [] };
+  return {
+    status: 'done', lang: 'vi', langName: 'Tiếng Việt', langSupported: true,
+    segments: [
+      { start: 0, end: 3, text: 'Xin chào mọi người.' },
+      { start: 3, end: 6, text: 'Đây là phụ đề gốc thử nghiệm.' },
+    ],
+  };
+};
 const likes = new Set(read('mock-likes', []));
 const saves = new Set(read('mock-saves', []));
 const follows = new Set(read('mock-follows', ['u0', 'u2', 'u7']));   // userId mà "tôi" đang theo dõi
@@ -76,11 +88,10 @@ const meUser = (email, username) => ({ _id: 'me', username, email, avatarUrl: nu
 const userById = (id) => users.find((u) => u._id === id) || (me && me._id === id ? me : null);
 const pubUser = (u) => u && { ...u, isFollowing: follows.has(u._id) };
 const pop = (v) => {
-  // mô phỏng job xử lý: processing -> ready -> kiểm duyệt
+  // mô phỏng job xử lý: kiểm duyệt + nén (processing) -> ready
   if (v._t0) {
     const s = (Date.now() - v._t0) / 1000;
-    if (v.status === 'processing' && s > 4) v.status = 'ready';
-    if (v.status === 'ready' && v.moderationStatus === 'pending' && s > 7) v.moderationStatus = 'approved';
+    if (v.status === 'processing' && s > 4) { v.status = 'ready'; v.moderationStatus = 'approved'; }
   }
   return {
     ...v, userId: pubUser(userById(v.userId)) || { _id: v.userId, username: 'user' }, isLiked: likes.has(v._id), isSaved: saves.has(v._id),
@@ -199,11 +210,19 @@ const routes = [
   ['post', /^\/comments$/, (b) => authed(() => {
     const content = b.content || b.text;
     const mentions = [...content.matchAll(/@([a-zA-Z0-9_]{3,30})/g)].map((m) => users.find((u) => u.username === m[1])).filter(Boolean).map((u) => ({ userId: u._id, username: u.username }));
-    const cm = { _id: oid(), videoId: b.videoId, userId: me._id, parentId: b.parentId || null, content, mentions, moderationStatus: 'approved', likeCount: 0, replyCount: 0, createdAt: new Date().toISOString() };
+    const target = b.parentId ? comments.find((x) => x._id === b.parentId) : null;
+    // Trả lời một câu trả lời → xếp dưới bình luận gốc (giống server)
+    const cm = { _id: oid(), videoId: b.videoId, userId: me._id, parentId: target ? target.parentId || target._id : null, replyToId: target?._id || null, content, mentions, moderationStatus: 'approved', likeCount: 0, replyCount: 0, createdAt: new Date().toISOString() };
     comments.push(cm);
     if (cm.parentId) { const parent = comments.find((x) => x._id === cm.parentId); if (parent) parent.replyCount++; }
     const v = findVideo(b.videoId); if (v) v.commentCount++;
     return ok(popC(cm), 201);
+  })],
+  ['patch', /^\/comments\/([^/]+)$/, (b, p, c, [id]) => authed(() => {
+    const cm = comments.find((x) => x._id === id);
+    if (!cm || cm.userId !== me._id) return fail('Bạn chỉ sửa được bình luận của mình', 403);
+    cm.content = String(b.content || '').trim(); cm.editedAt = new Date().toISOString();
+    return ok(popC(cm));
   })],
   ['post', /^\/comments\/([^/]+)\/like$/, (_, p, c, [id]) => authed(() => {
     const cm = comments.find((x) => x._id === id);
@@ -266,6 +285,9 @@ const routes = [
   })],
   ['get', /^\/dubbing\/([^/]+)\/status$/, (_, p, c, [id]) => { const t = tracks.find((x) => x._id === id); return t ? ok(trackStatus(t)) : fail('Track not found', 404); }],
   ['get', /^\/dubbing\/video\/([^/]+)$/, (_, p, c, [id]) => ok(tracks.filter((t) => t.videoId === id).map(trackStatus))],
+  // Phụ đề gốc giả: "nhận diện" xong sau 2 giây, luôn là tiếng Việt
+  ['get', /^\/dubbing\/captions\/([^/]+)$/, (_, p, c, [id]) => ok(mockCaption(id))],
+  ['post', /^\/dubbing\/captions\/([^/]+)$/, (_, p, c, [id]) => { captionsAt[id] ||= Date.now(); return ok(mockCaption(id), 202); }],
 
   ['get', /^\/notifications$/, () => authed(() => ok(notifications))],
   ['get', /^\/notifications\/unread-count$/, () => authed(() => ok({ count: notifications.filter((n) => !n.isRead).length }))],
@@ -273,6 +295,27 @@ const routes = [
   ['patch', /^\/notifications\/([^/]+)\/read$/, (_, p, c, [id]) => authed(() => { notifications = notifications.map((n) => (n._id === id ? { ...n, isRead: true } : n)); return ok(null); })],
 
   ['get', /^\/admin\/stats$/, () => ok({ users: users.length, videos: videos.length, reports: reports.length, pendingReports: videos.filter((v) => v.moderationStatus === 'flagged').length, pendingComments: 0 })],
+  ['get', /^\/admin\/overview$/, () => {
+    const held = videos.filter((v) => v.moderationStatus === 'flagged');
+    const m = (value) => ({ value, previous: value, delta: 0, change: 0 });
+    return ok({
+      generatedAt: new Date().toISOString(),
+      todo: { total: held.length, heldVideos: { count: 0, oldestAt: null }, pendingComments: { count: 0, oldestAt: null }, openReports: { count: held.length, oldestAt: held.length ? ago(1) : null, videos: held.length, content: 0 }, scanning: { count: 0, oldestAt: null } },
+      today: { newUsers: m(0), activeUsers: m(1), newVideos: m(0), views: m(0), dubs: m(0) },
+      models: { available: true, mock: true },
+      queues: { available: true, items: [{ key: 'transcode', waiting: 0, active: 0, failed24h: 0 }, { key: 'dubbing', waiting: 0, active: 0, failed24h: 0 }, { key: 'caption', waiting: 0, active: 0, failed24h: 0 }] },
+      recentLogs: [],
+    });
+  }],
+  ['get', /^\/admin\/inbox$/, () => {
+    const items = videos.filter((v) => v.moderationStatus === 'flagged').map((v) => ({
+      kind: 'video_report', id: v._id, waitingSince: ago(1), visible: true, title: v.title, author: pop(v).userId, thumbnailUrl: v.thumbnailUrl,
+      openReports: v.reportCount || 1, reasonCounts: { [v.flagReason || 'other']: v.reportCount || 1 }, lastReportedAt: ago(1), reports: [], score: null,
+    }));
+    const r = ok(items);
+    r.data.counts = { all: items.length, held: 0, videoReports: items.length, comments: 0, contentReports: 0, scanning: 0 };
+    return r;
+  }],
   ['get', /^\/admin\/reports$/, () => ok(videos.filter((v) => v.moderationStatus === 'flagged').map((v) => ({ ...pop(v), openReports: v.reportCount || 1, reasonCounts: { [v.flagReason || 'other']: v.reportCount || 1 }, lastReportedAt: ago(1), reports: [] })))],
   ['get', /^\/admin\/comments$/, () => ok([])],
   ['get', /^\/admin\/reports\/(comments|users)$/, () => ok([])],

@@ -12,10 +12,11 @@ import FollowButton from '../../components/common/FollowButton';
 import ReportDialog from '../../components/common/ReportDialog';
 import AvatarCropper from '../../components/profile/AvatarCropper';
 import FollowListSheet from '../../components/profile/FollowListSheet';
-import { VideoTile } from '../../components/video/VideoCard';
+import { VideoTile, playableIds } from '../../components/video/VideoCard';
 import useAuth from '../../hooks/useAuth';
 import { getProfile, updateProfile, uploadAvatar } from '../../api/auth.api';
-import { deleteVideo, getDrafts, getLikedVideos, getSavedVideos, getUserReposts, getUserVideos, togglePinVideo } from '../../api/video.api';
+import { deleteVideo, loadProfilePage, togglePinVideo } from '../../api/video.api';
+import useInfiniteScroll from '../../hooks/useInfiniteScroll';
 import { blockUser, changePassword, isPrivateError, unblockUser } from '../../api/user.api';
 import { errMsg } from '../../api/axiosClient';
 import { formatCount } from '../../utils/format';
@@ -314,16 +315,8 @@ export default function Profile() {
   // access: quyền xem các mục theo cài đặt quyền riêng tư của chủ hồ sơ (backend tính sẵn)
   const access = user?.access || { followers: true, following: true, liked: isMe, reposts: true };
 
-  const load = useCallback((cursor) => {
-    const id = user?._id;
-    return {
-      videos: () => getUserVideos(id, { cursor, sort }),
-      reposts: () => getUserReposts(id, cursor),
-      liked: () => getLikedVideos(id, cursor),
-      saved: () => getSavedVideos(cursor),
-      drafts: () => getDrafts(cursor),
-    }[tab]?.() ?? Promise.resolve({ videos: [], nextCursor: null });
-  }, [user?._id, tab, sort]);
+  const source = { tab, userId: user?._id, sort };
+  const load = useCallback((cursor) => loadProfilePage({ tab, userId: user?._id, sort }, cursor), [user?._id, tab, sort]);
 
   useEffect(() => {
     if (!user || blocked) return undefined;
@@ -335,6 +328,7 @@ export default function Profile() {
   }, [load, blocked]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const more = async () => {
+    if (loadingMore || list.next == null) return;
     setLoadingMore(true);
     try {
       const r = await load(list.next);
@@ -415,6 +409,9 @@ export default function Profile() {
   const [emptyTitle, emptyText] = (EMPTY[tab] || EMPTY.videos)(isMe);
   const locked = list.locked || (tab === 'liked' && !isMe && user && !access.liked);
   const { videos } = list;
+  // Cuộn gần cuối lưới → tự tải thêm (không cần bấm "Xem thêm")
+  const sentinel = useInfiniteScroll(more, list.next != null && !loadingMore);
+  const playable = playableIds(videos);
 
   const StatBtn = ({ k, value, label }) => {
     const hidden = !isMe && user && !access[k];
@@ -521,14 +518,16 @@ export default function Profile() {
               <>
                 <div className={GRID}>
                   {videos.map((v, i) => (
-                    <VideoTile key={v._id} video={v} index={i} from="profile"
+                    <VideoTile key={v._id} video={v} index={i} from="profile" list={playable} more={{ source, cursor: list.next }} showPin={tab === 'videos'}
                       onDelete={isMe && (tab === 'videos' || tab === 'drafts') ? remove : undefined}
                       onPin={isMe && tab === 'videos' ? pin : undefined} />
                   ))}
                 </div>
                 {list.next != null && (
-                  <div className="mt-6 text-center">
-                    <button onClick={more} disabled={loadingMore} className="btn-outline">{loadingMore ? 'Đang tải…' : 'Xem thêm'}</button>
+                  <div ref={sentinel} className="mt-6 flex justify-center py-2">
+                    {loadingMore
+                      ? <span className="h-6 w-6 animate-spin rounded-full border-2 border-line border-t-fg-muted" aria-label="Đang tải" />
+                      : <button onClick={more} className="btn-outline">Xem thêm</button>}
                   </div>
                 )}
               </>

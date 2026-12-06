@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     subtitle_max_words: int = 16
     # Số luồng CPU cho Whisper. 0 = tự chọn theo số nhân của máy.
     whisper_cpu_threads: int = 0
+    # Model chính chỉ dùng cho các ngôn ngữ này (cách nhau dấu phẩy). Bỏ trống = tự đoán:
+    # model PhoWhisper (chỉ học tiếng Việt) → "vi"; model Whisper gốc → mọi ngôn ngữ.
+    whisper_main_langs: str = ""
+    # Model đa ngôn ngữ dùng để NHẬN DIỆN ngôn ngữ và nhận dạng các ngôn ngữ model chính không hỗ trợ
+    # (VD video tiếng Anh khi model chính là PhoWhisper). Bỏ trống = không dùng.
+    whisper_multilingual_model: str = "small"
 
     # Mô hình dịch máy đa ngôn ngữ.
     translation_model: str = "facebook/nllb-200-distilled-600M"
@@ -41,6 +47,10 @@ class Settings(BaseSettings):
     download_timeout: int = 120
     model_cache_dir: str = "/models"
 
+    # ── Tìm kiếm theo ý nghĩa (vector nội dung) ────────────────────────
+    embedding_model: str = "intfloat/multilingual-e5-small"
+    embedding_max_length: int = 256
+
     # ── Kiểm duyệt bình luận (model bạn tự train) ──────────────────────
     # Đường dẫn thư mục HuggingFace hoặc file .pkl/.joblib. Bỏ trống = tắt (backend dùng bộ lọc từ khoá).
     moderation_model_path: str = ""
@@ -55,6 +65,11 @@ class Settings(BaseSettings):
     moderation_word_segmenter: str = "auto"
     moderation_device: str = "auto"  # auto | cpu
     moderation_max_batch: int = 64
+
+    # ── Kiểm duyệt hình ảnh video (NSFW) ───────────────────────────────
+    # Thư mục model hoặc tên repo HuggingFace. Bỏ trống = models/falconsai-nsfw, không có thì tự tải.
+    nsfw_model_path: str = ""
+    nsfw_max_frames: int = 40
 
     class Config:
         env_prefix = "AI_"

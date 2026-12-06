@@ -10,6 +10,7 @@ const CONTENT_REPORT_REASONS = [...REPORT_REASONS, 'impersonation'];
  *
  * status: open → resolved khi admin / kiểm duyệt viên xử lý.
  * resolution: dismissed (không vi phạm) | hidden (đã ẩn bình luận) | banned (đã khoá tài khoản)
+ *             | deleted (nội dung đã bị chủ xoá)
  */
 const contentReportSchema = new mongoose.Schema(
   {
@@ -24,7 +25,7 @@ const contentReportSchema = new mongoose.Schema(
     reason: { type: String, enum: CONTENT_REPORT_REASONS, required: true },
     note: { type: String, trim: true, maxlength: 300, default: '' },
     status: { type: String, enum: ['open', 'resolved'], default: 'open' },
-    resolution: { type: String, enum: ['dismissed', 'hidden', 'banned', null], default: null },
+    resolution: { type: String, enum: ['dismissed', 'hidden', 'banned', 'deleted', null], default: null },
     resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     resolvedAt: { type: Date, default: null },
   },

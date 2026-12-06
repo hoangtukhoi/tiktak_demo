@@ -96,9 +96,13 @@ exports.uploadVideo = async (req, res) => {
     if (scheduledAt <= new Date()) scheduledAt = null; // giờ đã qua → đăng ngay
   }
   const codes = SUPPORTED_LANGS.map((l) => l.code);
-  const sourceLang = codes.includes(String(body.sourceLang)) ? String(body.sourceLang) : 'vi';
-  // Ngôn ngữ cần lồng tiếng tự động khi video xử lý xong (bỏ mã lạ và chính ngôn ngữ gốc)
-  const dubLangs = [...new Set(parseList(body.dubLangs).map(String).filter((l) => codes.includes(l) && l !== sourceLang))];
+  // 'auto' (mặc định) → AI tự nhận diện ngôn ngữ khi tạo phụ đề gốc
+  const sourceLangManual = codes.includes(String(body.sourceLang));
+  const sourceLang = sourceLangManual ? String(body.sourceLang) : 'vi';
+  // Ngôn ngữ cần lồng tiếng tự động khi video xử lý xong (bỏ mã lạ và chính ngôn ngữ gốc —
+  // ngôn ngữ tự nhận diện thì job lồng tiếng tự bỏ qua sau khi biết)
+  const dubLangs = [...new Set(parseList(body.dubLangs).map(String)
+    .filter((l) => codes.includes(l) && (!sourceLangManual || l !== sourceLang)))];
 
   try {
     // 1. Tạo bản ghi Video ban đầu
@@ -121,6 +125,7 @@ exports.uploadVideo = async (req, res) => {
       isDraft,
       scheduledAt,
       sourceLang,
+      sourceLangManual,
       autoCaption: parseBool(body.autoCaption, false),
       dubLangs,
       allowComment: parseBool(body.allowComment, true),
@@ -157,18 +162,25 @@ exports.uploadVideo = async (req, res) => {
       storageService.IMMUTABLE_CACHE // key chứa uuid → không bao giờ đổi nội dung
     );
 
-    // 3. Thêm công việc vào hàng đợi transcode
-    const job = await transcodeQueue.add('transcode', {
-      videoId: video._id.toString(),
-      sourceKey: s3Key,
-      sourceBucket: storageService.BUCKETS.VIDEOS,
-    });
-
-    // 4. Cập nhật URL gốc và trạng thái
+    // 3. Cập nhật URL gốc và trạng thái — phải lưu TRƯỚC khi đưa vào hàng đợi:
+    // worker đọc ảnh bìa tự chọn từ DB (để kiểm duyệt) và có thể chạy ngay lập tức
     video.originalUrl = originalUrl;
     video.hlsUrl = originalUrl; // mặc định để xem được ngay
     video.status = 'processing';
     await video.save();
+
+    // 4. Thêm công việc vào hàng đợi transcode
+    let job;
+    try {
+      job = await transcodeQueue.add('transcode', {
+        videoId: video._id.toString(),
+        sourceKey: s3Key,
+        sourceBucket: storageService.BUCKETS.VIDEOS,
+      });
+    } catch (err) {
+      await Video.updateOne({ _id: video._id }, { status: 'failed', flagReason: err.message });
+      throw err;
+    }
 
     return success(
       res,

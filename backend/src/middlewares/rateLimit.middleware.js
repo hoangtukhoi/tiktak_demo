@@ -1,6 +1,20 @@
+const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
 
 const isProd = process.env.NODE_ENV === 'production';
+
+/**
+ * Test tải (loadtest/k6-tiktak.js): mọi người dùng ảo đi ra từ 1 IP nên bị giới hạn chung chặn ngay.
+ * Chỉ khi đặt LOADTEST_KEY (≥ 16 ký tự) trong .env, request gửi đúng header X-Loadtest-Key mới được bỏ qua
+ * giới hạn chung + giới hạn đếm view. Test xong xoá LOADTEST_KEY khỏi .env rồi khởi động lại backend.
+ */
+function isLoadTest(req) {
+  const key = process.env.LOADTEST_KEY;
+  const sent = req.get?.('x-loadtest-key');
+  if (!key || key.length < 16 || typeof sent !== 'string' || sent.length !== key.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(sent), Buffer.from(key));
+}
+exports.isLoadTest = isLoadTest;
 
 // Các request "nhẹ", gọi lặp lại theo thiết kế (đếm view, polling trạng thái, SSE)
 // không tính vào giới hạn chung — nếu tính, người dùng lướt feed vài phút là bị 429.
@@ -16,7 +30,7 @@ exports.apiLimiter = rateLimit({
   max: Number(process.env.API_RATE_LIMIT) || (isProd ? 1000 : 5000),
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => LIGHT_ROUTES.some((re) => re.test(req.path)),
+  skip: (req) => LIGHT_ROUTES.some((re) => re.test(req.path)) || isLoadTest(req),
   message: { success: false, message: 'Bạn gửi quá nhiều yêu cầu, thử lại sau ít phút' },
 });
 
@@ -26,6 +40,7 @@ exports.viewLimiter = rateLimit({
   max: 120,
   standardHeaders: true,
   legacyHeaders: false,
+  skip: isLoadTest,
   message: { success: false, message: 'Too many requests' },
 });
 
