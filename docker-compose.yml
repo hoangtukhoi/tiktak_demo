@@ -27,7 +27,8 @@ services:
     container_name: tiktak_redis
     restart: unless-stopped
     ports:
-      - '6379:6379'
+      # Cổng 6379 bị dự án khác chiếm → đặt REDIS_PORT trong .env cạnh file này, sửa REDIS_URL trong backend/.env cho khớp
+      - '${REDIS_PORT:-6379}:6379'
     command: redis-server --save 60 1 --loglevel warning
     volumes:
       - redis_data:/data

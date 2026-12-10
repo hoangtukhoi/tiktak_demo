@@ -5,7 +5,7 @@ export const ROUTES = {
 
 // Khớp backend utils/constants.js
 export const MAX_VIDEO_SIZE_MB = 500;
-export const MAX_VIDEO_DURATION_S = 180;
+export const MAX_VIDEO_DURATION_S = 300;
 
 export const LANG_FLAGS = { vi: 'VI', en: 'EN', zh: 'ZH', ja: 'JA', ko: 'KO', fr: 'FR', de: 'DE', es: 'ES', th: 'TH', id: 'ID' };
 

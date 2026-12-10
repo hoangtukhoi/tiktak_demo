@@ -7,6 +7,102 @@ Mỗi lần làm thêm, thêm một mục ngày mới theo mẫu ở cuối file
 
 ---
 
+## 07/12/2026 (Thứ Hai)
+
+### Test tải bằng k6 — đã chạy, báo cáo ở `loadtest/REPORT-2026-12-07.md`
+- **Kết quả:** chịu tốt **~50 người dùng cùng lúc** (p95 0,69 giây, 0% lỗi). 75 người: không lỗi nhưng p95 1,9 giây (tìm kiếm 3 giây). Thông lượng chững ở ~22–25 request/giây.
+- **Nút thắt là MongoDB Atlas M0**, không phải VM: CPU VM ~5% ở mức 75 người; mỗi truy vấn tới Atlas ~37 ms, M0 giới hạn số thao tác / giây. Cách nâng (chưa làm): Atlas M10, cache Redis phần đọc lặp lại, giảm truy vấn feed / tìm kiếm.
+- Mức 100 người bị nhiễu: có người dùng thật tải video lên trong lúc test (CPU lên 50–86%).
+- Đã dọn dữ liệu giả (6.264 lượt xem — đã trả lại số lượt xem 109 video, 749 lịch sử tìm kiếm, 313 hồ sơ khách, 356 khoá Redis) và **đã xoá `LOADTEST_KEY`** khỏi `.env` trên VM.
+- Thêm `PROFILE=level` (giữ đúng `VUS` người trong 2 phút) vào kịch bản.
+
+#### Chuẩn bị test tải
+- `loadtest/k6-tiktak.js`: mô phỏng khách lướt feed (gửi lượt xem, mở bình luận), tìm kiếm, xem trang cá nhân. Không tải file video, không tải lên / lồng tiếng / bình luận / thích. 4 mức: `smoke`, `load` (50 người), `stress` (25 → 500, tự dừng khi lỗi ≥ 1% hoặc p95 ≥ 1 giây), `spike` (0 → 300 trong 30 giây). Hướng dẫn: `loadtest/README.md`.
+- Backend: `LOADTEST_KEY` trong `.env` (≥ 16 ký tự) + header `X-Loadtest-Key` → bỏ qua giới hạn chung và giới hạn đếm view (`rateLimit.middleware.js`); không đặt thì không có tác dụng. Test: `tests/unit/middlewares/loadTestKey.test.js`.
+- `src/scripts/cleanLoadTest.js`: dọn lượt xem giả (trả lại viewCount / watchStats), lịch sử tìm kiếm, hồ sơ khách `loadtest_*`, cache Redis. Mặc định chỉ xem, `--apply` mới dọn.
+- Cả bộ test: 967 pass.
+- Đã deploy `rateLimit.middleware.js` + `cleanLoadTest.js` lên VM (backup `.env` cũ ở `~/backups/backend-env-*`).
+
+### Sửa: tìm người dùng — đã theo dõi rồi vẫn hiện nút "Theo dõi"
+- `GET /users/search` không trả `isFollowing` nên nút luôn ở trạng thái chưa theo dõi sau khi tải lại. Giờ trả kèm `isFollowing` khi đã đăng nhập (`user.controller.js` → `searchUsers`). Thêm test trong `searchSmart.int.test.js`. Đã deploy.
+
+### Tìm kiếm thông minh hơn (làm theo `docs/PLAN_SEARCH.md`, cả 4 giai đoạn)
+- **Lỗi cũ:** chỉ mục `$text` của MongoDB chỉ khớp nguyên từ, cài đặt tiếng Anh, nối các từ bằng HOẶC → gõ dở không ra, gõ sai không ra, "bún bò" ra cả video chỉ có chữ "bò", không tìm được theo tên tác giả hay lời nói trong video.
+- **Chỉ mục mới trên Video** (`services/searchIndex.service.js`): `searchText` (tiêu đề + hashtag + tác giả + mô tả + 300 ký tự phụ đề, chữ thường, bỏ dấu), `captionText`, `authorName`, vector nội dung `embedding`.
+  - Lưu / tạo video → tính ngay (hook trong `models/Video.js`). Sửa bằng update, có phụ đề mới, đổi username → đánh dấu, vòng quét mỗi phút (`server.js`) làm lại. Video cũ tự được lập chỉ mục ở lần quét đầu.
+- **Khớp chữ** (`services/searchEngine.service.js`), 2 bộ máy chọn bằng `SEARCH_ENGINE`:
+  - `basic` (mặc định, chạy mọi nơi kể cả test): gõ không dấu vẫn ra, từ cuối khớp kiểu gõ dở, **phải có đủ các từ**, khớp cả cụm xếp trên, gõ đúng dấu ("mèo") xếp trên chữ trùng khi bỏ dấu ("mẹo"), tìm được theo tên tác giả và lời nói trong video.
+  - `atlas`: Atlas Search (bỏ dấu bằng icuFolding, chịu lỗi gõ 1 ký tự, autocomplete). Lỗi thì tự quay về `basic` 5 phút. Chỉ mục định nghĩa ở `src/search/atlasIndexes.js`, tạo bằng `node src/scripts/createSearchIndexes.js`. **Chưa tạo trên Atlas, chưa bật.**
+  - Từ đồng nghĩa / viết tắt: `utils/searchSynonyms.js` ("đt" → "điện thoại", "bóng đá" ↔ "football"…). Tránh từ một âm tiết dễ trùng khi bỏ dấu (mèo/mẹo, chó/cho).
+- **Sửa lỗi gõ:** dưới 3 kết quả → so với từ vựng (tiêu đề, hashtag, từ khoá phổ biến). 0 kết quả thì tự tìm theo từ đã sửa ("bonh đá" → "bóng đá", trang hiện "Đang hiện kết quả cho …"); có ít kết quả thì gợi ý "Có phải bạn muốn tìm …".
+- **Tìm theo ý nghĩa:** ai-service thêm `POST /embed` (`app/embed.py`, model `intfloat/multilingual-e5-small`, 384 chiều, CPU). Backend tạo vector cho video trong vòng quét, vector từ khoá cache Redis 1 ngày.
+  - Model nhỏ cho điểm cosine dồn sát nhau (~0.78–0.88) nên **không dùng ngưỡng cố định**: chỉ lấy video nổi trội so với mặt bằng (z ≥ 1.5 và cao hơn trung bình ≥ 0.03). Thử trên 16 video mẫu: 14/15 từ khoá ra đúng, từ khoá không liên quan thì không ra gì.
+  - Kết quả chỉ khớp ý nghĩa tối đa 8 video và chỉ thêm khi khớp chữ ra dưới 5 video; khớp cả chữ lẫn ý nghĩa thì được cộng điểm.
+  - AI service tắt → bỏ qua phần này, tìm theo chữ vẫn chạy.
+- **Học từ hành vi:** video hay được bấm khi tìm một từ khoá (≥ 5 lượt tìm trong 30 ngày) được cộng tới 25% độ liên quan. `SearchLog` lưu thêm 20 kết quả đầu, bộ máy, từ đã sửa, số kết quả theo ý nghĩa.
+- **Trang quản trị, tab AI:** panel "Tìm kiếm": % không ra kết quả, % có bấm, vị trí trung bình video được bấm, số lần tự sửa lỗi gõ, từ khoá tìm nhiều / không ra gì / có kết quả mà không ai bấm, số video đã có vector.
+- **Trang tìm kiếm:** thông báo sửa lỗi gõ, tự tải thêm kết quả khi cuộn; mở video từ kết quả rồi lướt tới cuối cũng tự tải tiếp.
+- **Đổi hành vi có chủ ý:** tìm nhiều từ giờ phải khớp đủ các từ → sửa dữ liệu 1 test gợi ý cũ (`search.int.test.js`) cho đúng.
+- Test: thêm `tests/integration/searchSmart.int.test.js` (19 test). Cả bộ: 963 test pass.
+- Biến môi trường mới: backend `SEARCH_ENGINE`, `SEARCH_SEMANTIC`, `SEARCH_SEMANTIC_MIN/Z/GAP`; ai-service `AI_EMBEDDING_MODEL`, `AI_EMBEDDING_MAX_LENGTH` (đã ghi trong `.env.example`).
+- **Đã deploy, đã bật Atlas Search** (`SEARCH_ENGINE=atlas` trong `.env` trên VM). Backup trước khi deploy: `~/backups/pre-search-20261206-173519.tgz` (giờ VM là UTC).
+  - ai-service tải model vector lần đầu, `/embed` chạy được. 124 video đã có chỉ mục; 115 có vector, 9 video tiêu đề rác không tạo vector.
+  - Đã tạo 2 chỉ mục trên Atlas: `video_search`, `video_vector` (READY).
+- **Sửa sau khi thử trên dữ liệu thật:**
+  - Atlas mặc định chỉ cần khớp 1 từ và cho sai 1 ký tự cả với từ ngắn → "bong da" ra 50 video lung tung. Đổi thành **mọi từ phải khớp**; chịu lỗi gõ chỉ với từ ≥ 4 ký tự; video chỉ khớp nhờ lỗi gõ có độ liên quan tối đa 0.5.
+  - Nhiều video mẫu có tiêu đề là mã / tên file (`8b563ff9-…_all_131`) hoặc chỉ là số → vector của chúng gây nhiễu. Giờ bỏ phần vô nghĩa trước khi tạo vector; không còn chữ có nghĩa thì không tạo vector (`embeddingHash = 'none'`).
+  - Quyết định có sửa lỗi gõ hay không: chỉ đếm kết quả khớp chắc chắn (độ liên quan > 0.5), không đếm kết quả chỉ khớp nhờ lỗi gõ.
+- **Hạn chế còn lại:** từ gõ sai có nhiều cách sửa cách đều nhau thì chọn từ phổ biến hơn trong kho video (VD "bonh da" → "bình da" vì kho có nhiều video "bình yên" hơn "bóng đá"). Model vector nhỏ đôi khi ghép sai ý (thử: "đồ công nghệ" ra video sửa xe máy).
+
+## 06/12/2026 (Chủ Nhật)
+
+### Bình luận: trả lời câu trả lời, sửa, menu "…"
+- Nút **Trả lời** có cả ở câu trả lời; server vẫn giữ luồng 2 tầng (xếp dưới bình luận gốc, lưu `replyToId` = người được trả lời, thông báo gửi đúng người đó).
+- Menu **…** trên mỗi bình luận: của mình → Sửa / Xoá; của người khác → Báo cáo (chủ video và quản trị vẫn có thêm Xoá).
+- `PATCH /comments/:id`: chỉ người viết sửa được, chấm kiểm duyệt lại nội dung mới, hiện "đã sửa"; bình luận đã bị người kiểm duyệt ẩn thì không sửa được.
+- Thời gian chuyển mã trung vị đo bằng trường mới `Video.processedAt` thay vì `updatedAt` (trước đó bị đội lên vì mọi lần cập nhật video đều đổi `updatedAt`); video cũ không có số đo.
+
+### Làm lại trang quản trị (theo bản vẽ đã duyệt)
+- Tab mới: **Tổng quan** (việc cần làm, hôm nay so với hôm qua, sức khoẻ model AI + hàng đợi, hoạt động gần đây, tự làm mới 30 giây) · **Kiểm duyệt** (một hộp thư gộp video AI giữ lại, báo cáo video, bình luận chờ duyệt, báo cáo bình luận / tài khoản, video đang quét; cũ nhất lên đầu) · **AI** (quét NSFW, kiểm duyệt bình luận, lồng tiếng, phụ đề gốc) · **Thống kê** (thay tab Phân tích). Giữ Người dùng, Video, Nhật ký.
+- Khoảng thời gian 7 ngày / 30 ngày / **Tùy chọn** (từ ngày → đến ngày, giờ VN, tối đa 366 ngày); so với kỳ liền trước cùng độ dài; biểu đồ có đường kỳ trước nét đứt; xuất CSV.
+- Chỉ số mới: giữ chân sau 7 ngày, lướt qua trong 3 giây đầu, lượt xem / người xem, người xem nghe bản nào (ghi `audioLang`, `captionsOn` vào ViewEvent từ hôm nay), bản lồng tiếng theo ngày, dung lượng dùng thêm, thời gian xử lý báo cáo trung vị, % thay đổi hashtag.
+- API mới: `GET /admin/overview`, `/admin/inbox`, `/admin/analytics/ai`, `/admin/analytics/export`; `/admin/analytics` nhận `from`/`to`.
+- File: `services/adminInbox.service.js`, `adminOverview.service.js`, `aiAnalytics.service.js`; frontend `components/admin/*`.
+
+### Lỗi đã sửa
+- **Video đã gỡ vẫn hiện ở Top video** (và hashtag thịnh hành, gợi ý hashtag khi tìm kiếm): `publicMatch()` không loại `moderationStatus: 'removed'` → thêm vào `publicMatch` (giống `isLive`). Top video bỏ cả video đã xoá / AI đang giữ / chủ bị khoá; Top creator bỏ tài khoản bị khoá.
+- Kết quả quét NSFW ghi đè quyết định admin đưa ra trong lúc đang quét → chỉ ghi khi video còn `pending` (điều kiện nằm trong filter của update).
+- Admin / kiểm duyệt viên xoá hẳn video người khác qua `DELETE /api/videos/:id` mà không ghi nhật ký → API này chỉ cho chủ video (xoá mềm); staff dùng "Gỡ video".
+- Video chủ đã xoá vẫn còn báo cáo mở, vẫn đếm trong thống kê / hàng chờ → xoá thì đóng báo cáo (`resolution: 'deleted'`), mọi bộ đếm và danh sách bỏ video đã xoá.
+- "Người dùng mới hôm nay" tính theo nửa đêm UTC → theo giờ Việt Nam.
+- Duyệt bình luận không đóng báo cáo của bình luận đó; chặn lồng tiếng / phụ đề cho video đã gỡ; nhật ký ghi rõ "Giữ video" là bỏ qua bao nhiêu báo cáo; bộ lọc nhật ký theo hành động và người làm; nhãn trạng thái tiếng Việt ở tab Video, ẩn nút Duyệt/Gỡ khi video đang quét; bật lại khung trạng thái kiểm duyệt bình luận (tab AI).
+- Thêm 21 test (`adminDashboard.int.test.js`), toàn bộ 938 test qua.
+
+### Còn tồn đọng
+- Chưa làm: admin hạ quyền được admin khác; khoá tài khoản không trừ `commentCount`.
+- Thời gian quét NSFW từng video chưa được ghi nên tab AI chưa có "quét trung vị".
+
+---
+
+## 04/12/2026 (Thứ Sáu)
+
+### Kiểm duyệt hình ảnh video (NSFW) tự động
+Trước đây video xử lý xong là `approved` luôn, model NSFW đã tải về nhưng chưa có code dùng.
+- Worker quét video **trước khi nén**: 8–32 khung hình + ảnh bìa tự chọn → `POST /moderate/video` (ai-service, model `Falconsai/nsfw_image_detection`). 3 mức: cho qua / **chờ duyệt** (≥ 1 khung ≥ 0.6: vẫn nén nhưng ẩn) / **chặn** (≥ 75% khung ≥ 0.9: không nén, không lồng tiếng).
+- AI service tắt / lỗi / thiếu ffmpeg → video vào hàng chờ duyệt. Khi dev / demo có thể đặt `VIDEO_MODERATION_FALLBACK=allow` trong `backend/.env`.
+- Cờ mới `Video.moderationHold`: video bị giữ lại chỉ chủ video và admin xem được. Video bị gắn cờ do báo cáo vẫn xem được như trước.
+- Admin duyệt video bị giữ → video hiện ra, nén nếu chưa nén, rồi mới báo người được tag và lồng tiếng. Chủ video nhận thông báo khi bị chờ duyệt / được duyệt / bị chặn.
+- Sửa `upload.controller`: lưu video vào DB trước khi đưa vào hàng đợi (worker có thể đọc trước khi ảnh bìa tự chọn được lưu).
+- Đo trên 100 video mẫu (đều sạch): 98 cho qua, 2 chờ duyệt do nhận nhầm (cận mặt, bàn tay), 0 bị chặn. Luật ban đầu "2 khung ≥ 0.9 là chặn" chặn nhầm video cận mặt nên đổi thành 75%.
+- File: `ai-service/app/nsfw.py`, backend `services/videoModeration.service.js`, `jobs/transcodeVideo.job.js`. Thêm 26 test, toàn bộ 909 test qua.
+
+### Còn tồn đọng
+- Chưa đo khả năng phát hiện video vi phạm thật (cần bộ ảnh / video đã gán nhãn).
+- Video đăng trước ngày này chưa được quét.
+- Chưa thử trang Tải lên trên trình duyệt.
+
+---
+
 ## 21/11/2026 (Thứ Bảy)
 
 ### Tool tải + đăng video mẫu (100 video, 10 chủ đề)

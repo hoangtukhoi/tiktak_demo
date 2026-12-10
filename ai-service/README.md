@@ -11,6 +11,8 @@ vào đây qua HTTP, service không truy cập database.
 | POST | `/transcribe` | Nhận dạng lời thoại kèm mốc thời gian |
 | POST | `/translate` | Dịch từng segment sang ngôn ngữ đích |
 | POST | `/tts` | Tổng hợp giọng nói, khớp thời lượng video gốc |
+| POST | `/moderate/video` | Chấm điểm NSFW cho các khung hình của video |
+| POST | `/moderate/comments` | Chấm điểm vi phạm cho bình luận |
 
 Mọi endpoint trừ `/health` yêu cầu header `X-Internal-Key` trùng với
 `AI_INTERNAL_KEY`, đồng thời trùng `INTERNAL_KEY` phía backend.
@@ -22,6 +24,7 @@ Mọi endpoint trừ `/health` yêu cầu header `X-Internal-Key` trùng với
 | Speech-to-Text | faster-whisper | Mặc định `small`, chạy được trên CPU |
 | Dịch máy | NLLB-200 distilled 600M | Hỗ trợ 10 ngôn ngữ của dự án |
 | Text-to-Speech | edge-tts | Không cần GPU, không cần tải model |
+| Kiểm duyệt hình ảnh | Falconsai/nsfw_image_detection | ViT, 12 khung hình mất khoảng 2 giây trên CPU |
 
 Lần chạy đầu tiên sẽ tải model về `AI_MODEL_CACHE_DIR`, mất vài phút tuỳ mạng.
 
@@ -49,12 +52,19 @@ docker run -p 8002:8002 -v tiktak-models:/models --env-file ai-service/.env tikt
 `POST /transcribe`
 
 ```json
-{ "audio_url": "http://minio:9000/tiktak-audio/<id>/audio/source.wav", "language": "vi" }
+{ "audio_url": "http://minio:9000/tiktak-audio/<id>/audio/source.wav", "language": null }
 ```
+
+`language: null` → tự nhận diện ngôn ngữ. Khi model chính là PhoWhisper (chỉ học tiếng Việt),
+model đa ngôn ngữ (`AI_WHISPER_MULTILINGUAL_MODEL`, mặc định `small`) nhận diện trước:
+tiếng Việt → PhoWhisper nhận dạng (chính xác hơn), ngôn ngữ khác → model đa ngôn ngữ nhận dạng luôn.
+Backend gọi bước này để tạo **phụ đề gốc** cho mọi video, rồi lồng tiếng dịch từ đúng ngôn ngữ đó.
 
 ```json
 {
-  "language": "vi",
+  "language": "en",
+  "language_probability": 0.97,
+  "model": "small",
   "duration": 32.5,
   "text": "...",
   "segments": [{ "id": 0, "start": 0.0, "end": 3.2, "text": "Xin chào" }]
@@ -74,6 +84,14 @@ Segment nào đọc dài hơn khoảng thời gian gốc sẽ được tăng t�
   từng ngôn ngữ, chưa giữ được đặc trưng giọng người nói gốc.
 - Chưa có lip-sync (Wav2Lip).
 - Model dịch tải toàn bộ vào RAM, cần khoảng 3 GB cho bản 600M.
+
+## Kiểm duyệt hình ảnh video
+
+Backend cắt 8–32 khung hình (kèm ảnh bìa tự chọn) trước khi nén video và gửi tới `POST /moderate/video`:
+`{ "frames": ["<ảnh base64>"] }` → `{ "scores": [0.01], "model": "falconsai-nsfw" }` (xác suất NSFW từng ảnh, tối đa 40 ảnh).
+Quyết định cho qua / chờ duyệt / chặn nằm ở backend, xem `VIDEO_*` trong `backend/.env.example`.
+
+Model đọc từ `models/falconsai-nsfw` nếu đủ `config.json`, `preprocessor_config.json`, `model.safetensors`; thiếu file thì tự tải từ HuggingFace.
 
 ## Kiểm duyệt bình luận
 

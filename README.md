@@ -28,6 +28,7 @@ viết bằng Python.
 **Quản trị**
 
 - Dashboard số liệu người dùng, video, lượt xem, báo cáo chờ xử lý
+- Tự động quét NSFW khi tải video lên: cho qua, chờ duyệt hoặc chặn
 - Hàng đợi kiểm duyệt, tự động gắn cờ video khi đủ 3 báo cáo
 - Khoá và mở khoá tài khoản, xác thực tài khoản
 - Nhật ký thao tác của admin
